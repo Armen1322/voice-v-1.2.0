@@ -35,6 +35,6 @@ info = {
 }
 (release / "version.json").write_text(json.dumps(info, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 print("Done. Files for GitHub:")
-print("  1) release/voicechat.py -> корень репозитория как voicechat.py")
-print("  2) release/version.json -> корень репозитория как version.json")
-print("  3) dist/Voice.exe -> GitHub Release с тегом v" + version)
+print("  1) release/voicechat.py -> repository root as voicechat.py")
+print("  2) release/version.json -> repository root as version.json")
+print("  3) dist/Voice.exe -> GitHub Release with tag v" + version)
