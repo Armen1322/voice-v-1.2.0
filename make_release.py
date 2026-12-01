@@ -30,7 +30,7 @@ info = {
     "exe_sha256": hashlib.sha256(exe.read_bytes()).hexdigest(),
 }
 (release / "version.json").write_text(json.dumps(info, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-print("Готово. Файлы для GitHub:")
+print("Done. Files for GitHub:")
 print("  1) release/voicechat.py -> корень репозитория как voicechat.py")
 print("  2) release/version.json -> корень репозитория как version.json")
 print("  3) dist/Voice.exe -> GitHub Release с тегом v" + version)
