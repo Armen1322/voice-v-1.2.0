@@ -3,6 +3,10 @@ import hashlib
 import json
 import re
 from pathlib import Path
+import sys
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
 
 ROOT = Path(__file__).resolve().parent
 source = (ROOT / "voicechat.py").read_text(encoding="utf-8").replace("\r\n", "\n")
