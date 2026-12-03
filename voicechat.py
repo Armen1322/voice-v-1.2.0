@@ -10,6 +10,7 @@
 Играйте в наушниках, иначе будет эхо.
 """
 import collections
+import base64
 import ctypes
 import hashlib
 import io
@@ -34,7 +35,7 @@ import tkinter as tk
 from PIL import Image, ImageEnhance, ImageOps, ImageTk
 
 # Версия программы. Увеличивайте её при каждом обновлении (1.1.0 -> 1.1.1 -> 1.2.0).
-APP_VERSION = "1.5.2"
+APP_VERSION = "1.5.3"
 # Репозиторий на GitHub для автообновлений, в формате "ЛОГИН/ИМЯ". Пусто = обновления выключены.
 GITHUB_REPO = "Armen1322/voice-v-1.2.0"
 
@@ -1405,11 +1406,17 @@ class Updater:
             f.write(raw)
         os.replace(temp, staged)
 
-        # PowerShell отправляет окну WM_CLOSE: приложение закрывается штатно,
-        # сохраняет настройки, после чего BAT заменяет EXE и запускает его снова.
-        close_ps = os.path.join(UPDATE_DIR, "close_voice.ps1")
+        # Весь скрипт PowerShell передаётся в UTF-16LE Base64.
+        # Это исключает порчу кириллических путей в BAT/CMD.
+        def ps_quote(value):
+            return "'" + str(value).replace("'", "''") + "'"
+
+        pid = os.getpid()
         ps_script = (
-            "param([int]$ProcessId)\n"
+            "$ErrorActionPreference = 'Stop'\n"
+            "$target = " + ps_quote(target) + "\n"
+            "$staged = " + ps_quote(staged) + "\n"
+            "$voicePid = " + str(pid) + "\n"
             "Add-Type @'\n"
             "using System;\n"
             "using System.Runtime.InteropServices;\n"
@@ -1418,37 +1425,24 @@ class Updater:
             "  public static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);\n"
             "}\n"
             "'@\n"
-            "$p = Get-Process -Id $ProcessId -ErrorAction SilentlyContinue\n"
-            "if ($p -and $p.MainWindowHandle -ne 0) {\n"
+            "$p = Get-Process -Id $voicePid -ErrorAction SilentlyContinue\n"
+            "if ($p -and $p.MainWindowHandle -ne [IntPtr]::Zero) {\n"
             "  [VoiceWindowClose]::PostMessage($p.MainWindowHandle, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null\n"
             "}\n"
+            "try { Wait-Process -Id $voicePid -ErrorAction SilentlyContinue } catch {}\n"
+            "Copy-Item -LiteralPath $staged -Destination $target -Force\n"
+            "$workDir = Split-Path -LiteralPath $target -Parent\n"
+            "Start-Process -FilePath $target -WorkingDirectory $workDir\n"
+            "Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue\n"
         )
-        with open(close_ps, "w", encoding="utf-8", newline="") as f:
-            f.write(ps_script)
-
-        bat = os.path.join(UPDATE_DIR, "apply_voice_update.bat")
-        pid = os.getpid()
-        q_target = target.replace('"', '""')
-        q_staged = staged.replace('"', '""')
-        q_close_ps = close_ps.replace('"', '""')
-        script = (
-            "@echo off\r\nsetlocal\r\n"
-            f'powershell -NoProfile -ExecutionPolicy Bypass -File "{q_close_ps}" {pid} >nul 2>&1\r\n'
-            ":wait_for_voice\r\n"
-            f'tasklist /FI "PID eq {pid}" /NH | findstr /C:"{pid}" >nul\r\n'
-            "if not errorlevel 1 (timeout /t 1 /nobreak >nul & goto wait_for_voice)\r\n"
-            f'copy /Y "{q_staged}" "{q_target}" >nul\r\n'
-            "if errorlevel 1 goto failed\r\n"
-            f'start "" "{q_target}"\r\n'
-            f'del "{q_staged}" >nul 2>&1\r\ndel "{q_close_ps}" >nul 2>&1\r\ndel "%~f0" >nul 2>&1\r\nexit /b 0\r\n:failed\r\n'
-            f'start "" "{q_target}"\r\n'
-            f'del "{q_staged}" >nul 2>&1\r\ndel "{q_close_ps}" >nul 2>&1\r\ndel "%~f0" >nul 2>&1\r\n'
-        )
-        with open(bat, "w", encoding="utf-8", newline="") as f:
-            f.write(script)
+        encoded = base64.b64encode(ps_script.encode("utf-16le")).decode("ascii")
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
-        subprocess.Popen(["cmd.exe", "/c", "start", "", bat],
-                         creationflags=flags, close_fds=True)
+        subprocess.Popen(
+            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
+             "-EncodedCommand", encoded],
+            creationflags=flags,
+            close_fds=True
+        )
         return True
 
     def _run(self):
