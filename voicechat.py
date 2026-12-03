@@ -1395,51 +1395,114 @@ class Updater:
             raise ValueError("не совпала контрольная сумма EXE")
         if not sys.platform.startswith("win"):
             return False
+
         target = os.path.abspath(sys.executable)
         if os.path.basename(target).lower() != "voice.exe":
-            # Не пытаемся заменять произвольный исполняемый файл.
             raise ValueError("автообновление EXE поддерживается для Voice.exe")
+
         os.makedirs(UPDATE_DIR, exist_ok=True)
+        os.makedirs(DATA_DIR, exist_ok=True)
+
         staged = os.path.join(UPDATE_DIR, "Voice.exe.new")
         temp = staged + ".tmp"
+        log_path = os.path.join(DATA_DIR, "update.log")
+        started_path = os.path.join(DATA_DIR, "started_version.txt")
+
         with open(temp, "wb") as f:
             f.write(raw)
         os.replace(temp, staged)
 
-        # Весь скрипт PowerShell передаётся в UTF-16LE Base64.
-        # Это исключает порчу кириллических путей в BAT/CMD.
         def ps_quote(value):
             return "'" + str(value).replace("'", "''") + "'"
 
         pid = os.getpid()
+        expected = str(expected_hash).lower()
+
         ps_script = (
             "$ErrorActionPreference = 'Stop'\n"
+            "$log = " + ps_quote(log_path) + "\n"
             "$target = " + ps_quote(target) + "\n"
             "$staged = " + ps_quote(staged) + "\n"
+            "$expected = " + ps_quote(expected) + "\n"
+            "$expectedVersion = " + ps_quote(remote) + "\n"
+            "$started = " + ps_quote(started_path) + "\n"
             "$voicePid = " + str(pid) + "\n"
-            "Add-Type @'\n"
-            "using System;\n"
-            "using System.Runtime.InteropServices;\n"
-            "public static class VoiceWindowClose {\n"
-            "  [DllImport(\"user32.dll\", SetLastError=true)]\n"
-            "  public static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);\n"
+            "$backup = $target + '.bak'\n"
+            "$temp = $target + '.update'\n"
+            "$failed = $target + '.failed'\n"
+            "$replaced = $false\n"
+            "$newProcess = $null\n"
+            "function Write-UpdateLog([string]$message) {\n"
+            "  Add-Content -LiteralPath $log -Value \"$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') $message\" -Encoding UTF8\n"
             "}\n"
-            "'@\n"
-            "$p = Get-Process -Id $voicePid -ErrorAction SilentlyContinue\n"
-            "if ($p -and $p.MainWindowHandle -ne [IntPtr]::Zero) {\n"
-            "  [VoiceWindowClose]::PostMessage($p.MainWindowHandle, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null\n"
+            "try {\n"
+            "  Write-UpdateLog 'Updater started'\n"
+            "  $deadline = (Get-Date).AddSeconds(40)\n"
+            "  while (Get-Process -Id $voicePid -ErrorAction SilentlyContinue) {\n"
+            "    if ((Get-Date) -ge $deadline) {\n"
+            "      throw 'Timeout: old Voice process did not exit'\n"
+            "    }\n"
+            "    Start-Sleep -Milliseconds 300\n"
+            "  }\n"
+            "  Write-UpdateLog 'Old process exited'\n"
+            "  $actual = (Get-FileHash -LiteralPath $staged -Algorithm SHA256).Hash.ToLower()\n"
+            "  if ($actual -ne $expected) { throw 'Staged EXE SHA256 mismatch' }\n"
+            "  if (Test-Path $temp) { Remove-Item $temp -Force }\n"
+            "  Copy-Item -LiteralPath $staged -Destination $temp -Force\n"
+            "  $copied = (Get-FileHash -LiteralPath $temp -Algorithm SHA256).Hash.ToLower()\n"
+            "  if ($copied -ne $expected) { throw 'Temporary EXE SHA256 mismatch' }\n"
+            "  if (Test-Path $backup) { Remove-Item $backup -Force }\n"
+            "  if (Test-Path $failed) { Remove-Item $failed -Force }\n"
+            "  [System.IO.File]::Replace($temp, $target, $backup, $true)\n"
+            "  $replaced = $true\n"
+            "  Write-UpdateLog 'EXE replaced; backup created'\n"
+            "  $installed = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash.ToLower()\n"
+            "  if ($installed -ne $expected) { throw 'Installed EXE SHA256 mismatch' }\n"
+            "  $workDir = Split-Path -LiteralPath $target -Parent\n"
+            "  Remove-Item -LiteralPath $started -Force -ErrorAction SilentlyContinue\n"
+            "  $newProcess = Start-Process -FilePath $target -WorkingDirectory $workDir -PassThru\n"
+            "  if (-not $newProcess) { throw 'New Voice process did not start' }\n"
+            "  $deadline = (Get-Date).AddSeconds(30)\n"
+            "  $ready = $false\n"
+            "  while ((Get-Date) -lt $deadline) {\n"
+            "    if (Test-Path -LiteralPath $started) {\n"
+            "      $startedVersion = (Get-Content -LiteralPath $started -Raw).Trim()\n"
+            "      if ($startedVersion -eq $expectedVersion) { $ready = $true; break }\n"
+            "    }\n"
+            "    if ($newProcess.HasExited) { throw 'New Voice exited before startup confirmation' }\n"
+            "    Start-Sleep -Milliseconds 300\n"
+            "  }\n"
+            "  if (-not $ready) { throw 'Voice startup confirmation timed out' }\n"
+            "  Write-UpdateLog 'New Voice startup confirmed'\n"
+            "  Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue\n"
+            "  Write-UpdateLog 'Update completed; previous EXE kept as backup'\n"
+            "} catch {\n"
+            "  Write-UpdateLog ('ERROR: ' + $_.Exception.ToString())\n"
+            "  if ($newProcess -and -not $newProcess.HasExited) {\n"
+            "    Stop-Process -Id $newProcess.Id -Force -ErrorAction SilentlyContinue\n"
+            "  }\n"
+            "  if ($replaced -and (Test-Path $backup)) {\n"
+            "    try {\n"
+            "      [System.IO.File]::Replace($backup, $target, $failed, $true)\n"
+            "      Remove-Item -LiteralPath $failed -Force -ErrorAction SilentlyContinue\n"
+            "      Write-UpdateLog 'Previous EXE restored'\n"
+            "    } catch {\n"
+            "      Write-UpdateLog ('ROLLBACK ERROR: ' + $_.Exception.ToString())\n"
+            "    }\n"
+            "  }\n"
+            "  exit 1\n"
             "}\n"
-            "try { Wait-Process -Id $voicePid -ErrorAction SilentlyContinue } catch {}\n"
-            "Copy-Item -LiteralPath $staged -Destination $target -Force\n"
-            "$workDir = Split-Path -LiteralPath $target -Parent\n"
-            "Start-Process -FilePath $target -WorkingDirectory $workDir\n"
-            "Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue\n"
         )
+
         encoded = base64.b64encode(ps_script.encode("utf-16le")).decode("ascii")
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+
         subprocess.Popen(
-            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
-             "-EncodedCommand", encoded],
+            [
+                "powershell.exe", "-NoProfile",
+                "-ExecutionPolicy", "Bypass",
+                "-EncodedCommand", encoded
+            ],
             creationflags=flags,
             close_fds=True
         )
@@ -1817,6 +1880,11 @@ class App(ctk.CTk):
             self.tabs.set("Настройки")
         self.protocol("WM_DELETE_WINDOW", self.close)
         self._ready = True
+        try:
+            with open(os.path.join(DATA_DIR, "started_version.txt"), "w", encoding="utf-8") as f:
+                f.write(APP_VERSION)
+        except OSError:
+            pass
         if self.updater.enabled:
             self.after(3000, self.updater.check)  # проверка в фоне через 3 секунды после запуска
         if self.admin_mode and self.cfg_admin.get("autostart"):

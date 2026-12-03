@@ -1,8 +1,8 @@
 {
   "version": "1.5.3",
   "file": "voicechat.py",
-  "sha256": "9ef9d741416665442d1b52c716495d1ebbb09581dbc22b0400983b38513c6885",
+  "sha256": "a4f905a3687ec89f945d9a30471abc6a89f3d29de5b2b6eb60cf2a33e9e68de4",
   "exe_file": "Voice.exe",
   "exe_url": "https://github.com/Armen1322/voice-v-1.2.0/releases/download/v1.5.3/Voice.exe",
-  "exe_sha256": "5d9377348993514af4c858dbc06c8ad45c1be36d4c6a32bc5f295a5d997dad8e"
+  "exe_sha256": "57877101ce2b3b499ae5ee52ffb80c5f6549d40b52818ade38cea8bb638b2f5d"
 }
