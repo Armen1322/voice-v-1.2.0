@@ -1,0 +1,8 @@
+customtkinter
+sounddevice
+numpy
+opuslib
+pyogg
+Pillow
+imageio-ffmpeg
+pyrnnoise
