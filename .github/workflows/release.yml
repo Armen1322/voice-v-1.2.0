@@ -42,4 +42,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         shell: pwsh
         run: |
-          gh release create $env:GITHUB_REF_NAME dist/Voice.exe dist/Voice.exe.sha256 dist/voicechat.py dist/version.json --title "Voice $env:GITHUB_REF_NAME" --notes "Voice $env:GITHUB_REF_NAME. Дальнейшие обновления скачиваются встроенным механизмом Voice. В настройках можно включить или отключить автоматическую установку." --latest
+          gh release create $env:GITHUB_REF_NAME dist/Voice.exe dist/Voice.exe.sha256 dist/voicechat.py dist/version.json --title "Voice $env:GITHUB_REF_NAME" --notes "Voice $env:GITHUB_REF_NAME. Автообновления для всех пользователей управляются владельцем через настройки Voice." --latest
