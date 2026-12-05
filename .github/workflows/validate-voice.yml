@@ -1,0 +1,19 @@
+name: Validate Voice source
+
+on:
+  push:
+    branches:
+      - release/voice-1.6.0
+
+jobs:
+  syntax:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check Python syntax
+        run: python -m py_compile voicechat.py launcher.py server.py make_release.py

@@ -31,20 +31,26 @@ def version_of(path):
         return ()
 
 
+def updates_allowed():
+    """Скачанный исходник применяется только при разрешении владельца в GitHub."""
+    url = "https://raw.githubusercontent.com/Armen1322/voice-v-1.2.0/main/update_policy.json"
+    request = urllib.request.Request(url, headers={"User-Agent": "Voice-Updater"})
+    try:
+        with urllib.request.urlopen(request, timeout=8) as response:
+            policy = json.loads(response.read(100_001).decode("utf-8"))
+        return isinstance(policy, dict) and policy.get("enabled") is True
+    except Exception:
+        # Нет доступа к файлу политики — не устанавливаем ожидающее обновление.
+        return False
+
+
 def main():
     base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
     bundled = os.path.join(base, "voicechat.py")
     data = data_dir()
-    settings_path = os.path.join(data, "settings.json")
     pending = os.path.join(data, "app", "voicechat.py.pending")
-    enabled = True
-    try:
-        with open(settings_path, encoding="utf-8") as f:
-            enabled = bool(json.load(f).get("auto_install_updates", True))
-    except (OSError, ValueError, AttributeError):
-        pass
 
-    if enabled and os.path.isfile(pending):
+    if updates_allowed() and os.path.isfile(pending):
         bundled_version = version_of(bundled)
         pending_version = version_of(pending)
         bad_file = os.path.join(data, "app", "bad_update.txt")

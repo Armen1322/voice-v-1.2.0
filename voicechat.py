@@ -36,7 +36,7 @@ import tkinter as tk
 from PIL import Image, ImageEnhance, ImageOps, ImageTk, ImageGrab
 
 # Версия программы. Увеличивайте её при каждом обновлении (1.1.0 -> 1.1.1 -> 1.2.0).
-APP_VERSION = "1.5.9"
+APP_VERSION = "1.6.0"
 # Автообновления внутри Voice отключены. Выпуск и установка обновлений — отдельными скриптами.
 GITHUB_REPO = "Armen1322/voice-v-1.2.0"  # только URL фонового изображения; автообновлений нет
 
@@ -81,6 +81,138 @@ STATE_FILE = os.path.join(DATA_DIR, "server_state.json")   # баны и ист�
 _LEGACY = [os.path.join(os.path.dirname(os.path.abspath(__file__)), "settings.json")]
 if getattr(sys, "frozen", False):
     _LEGACY.append(os.path.join(os.path.dirname(sys.executable), "settings.json"))
+
+
+
+
+OWNER_LOGIN = "Armen1322"
+UPDATE_POLICY_URL = f"https://raw.githubusercontent.com/{GITHUB_REPO}/main/update_policy.json"
+UPDATE_POLICY_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/contents/update_policy.json"
+OWNER_TOKEN_FILE = os.path.join(DATA_DIR, "update_owner.dpapi")
+
+
+def read_update_policy():
+    """Читает общее разрешение владельца. При сетевой ошибке вызывающий код запрещает обновление."""
+    req = urllib.request.Request(UPDATE_POLICY_URL, headers={"User-Agent": "Voice-Updater"})
+    with urllib.request.urlopen(req, timeout=12) as response:
+        policy = json.loads(response.read(100_001).decode("utf-8"))
+    if not isinstance(policy, dict) or not isinstance(policy.get("enabled"), bool):
+        raise ValueError("Некорректный файл update_policy.json")
+    return policy
+
+
+def _owner_dpapi(data, protect):
+    """Шифрует токен Windows DPAPI, привязанным к текущей учётной записи Windows."""
+    if platform.system() != "Windows":
+        raise OSError("Настройка владельца доступна только в Windows")
+
+    class DATA_BLOB(ctypes.Structure):
+        _fields_ = [
+            ("cbData", ctypes.c_uint32),
+            ("pbData", ctypes.POINTER(ctypes.c_ubyte)),
+        ]
+
+    raw = ctypes.create_string_buffer(data)
+    input_blob = DATA_BLOB(len(data), ctypes.cast(raw, ctypes.POINTER(ctypes.c_ubyte)))
+    output_blob = DATA_BLOB()
+    crypt32 = ctypes.WinDLL("Crypt32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("Kernel32", use_last_error=True)
+
+    if protect:
+        func = crypt32.CryptProtectData
+        func.argtypes = [
+            ctypes.POINTER(DATA_BLOB), ctypes.c_wchar_p, ctypes.POINTER(DATA_BLOB),
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(DATA_BLOB)
+        ]
+        ok = func(ctypes.byref(input_blob), "Voice update owner token", None,
+                  None, None, 0, ctypes.byref(output_blob))
+    else:
+        func = crypt32.CryptUnprotectData
+        func.argtypes = [
+            ctypes.POINTER(DATA_BLOB), ctypes.c_void_p, ctypes.POINTER(DATA_BLOB),
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(DATA_BLOB)
+        ]
+        ok = func(ctypes.byref(input_blob), None, None, None, None, 0, ctypes.byref(output_blob))
+
+    if not ok:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        return ctypes.string_at(output_blob.pbData, output_blob.cbData)
+    finally:
+        kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+        kernel32.LocalFree.restype = ctypes.c_void_p
+        kernel32.LocalFree(ctypes.cast(output_blob.pbData, ctypes.c_void_p))
+
+
+def load_update_owner_token():
+    try:
+        with open(OWNER_TOKEN_FILE, "rb") as file:
+            return _owner_dpapi(file.read(), False).decode("utf-8")
+    except (OSError, ValueError, UnicodeError):
+        return ""
+
+
+def save_update_owner_token(token):
+    encrypted = _owner_dpapi(token.encode("utf-8"), True)
+    os.makedirs(DATA_DIR, exist_ok=True)
+    tmp = OWNER_TOKEN_FILE + ".tmp"
+    with open(tmp, "wb") as file:
+        file.write(encrypted)
+    os.replace(tmp, OWNER_TOKEN_FILE)
+
+
+def verify_update_owner_token(token):
+    req = urllib.request.Request(
+        "https://api.github.com/user",
+        headers={
+            "User-Agent": "Voice-Updater",
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {token}",
+            "X-GitHub-Api-Version": "2022-11-28",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=15) as response:
+        profile = json.loads(response.read(100_001).decode("utf-8"))
+    return str(profile.get("login", "")).casefold() == OWNER_LOGIN.casefold()
+
+
+def write_update_policy(token, enabled):
+    """Меняет общий флаг в репозитории. Для записи нужен токен владельца с Contents: read/write."""
+    headers = {
+        "User-Agent": "Voice-Updater",
+        "Accept": "application/vnd.github+json",
+        "Authorization": f"Bearer {token}",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    get_req = urllib.request.Request(UPDATE_POLICY_API_URL + "?ref=main", headers=headers)
+    with urllib.request.urlopen(get_req, timeout=15) as response:
+        current = json.loads(response.read(500_001).decode("utf-8"))
+    sha = current.get("sha")
+    if not sha:
+        raise ValueError("GitHub не вернул SHA файла update_policy.json")
+
+    policy = {
+        "enabled": bool(enabled),
+        "message": "Автообновления разрешены владельцем" if enabled
+                   else "Автообновления временно запрещены владельцем",
+    }
+    content = base64.b64encode(
+        (json.dumps(policy, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    ).decode("ascii")
+    body = json.dumps({
+        "message": "Изменение политики автообновлений Voice",
+        "content": content,
+        "sha": sha,
+        "branch": "main",
+    }).encode("utf-8")
+    put_req = urllib.request.Request(
+        UPDATE_POLICY_API_URL, data=body, headers=headers, method="PUT"
+    )
+    with urllib.request.urlopen(put_req, timeout=20) as response:
+        result = json.loads(response.read(500_001).decode("utf-8"))
+    if not result.get("content", {}).get("sha"):
+        raise ValueError("GitHub не подтвердил сохранение политики")
+    return policy
 
 
 ADMIN_FLAG = os.path.join(DATA_DIR, "admin.flag")   # файл есть = на этом компьютере доступна панель администратора
@@ -1806,8 +1938,7 @@ class Toast(ctk.CTkToplevel):
 
 
 class ReleaseUpdater:
-    """Скачивает исходник новой версии из последнего GitHub Release в фоне.
-    Launcher применит его при следующем запуске, если включена автоустановка."""
+    """Скачивает исходник новой версии только при разрешении владельца."""
     REPO = "Armen1322/voice-v-1.2.0"
 
     def __init__(self, app):
@@ -1844,6 +1975,11 @@ class ReleaseUpdater:
 
     def _run(self):
         try:
+            self._set_status("проверяю разрешение владельца…")
+            policy = read_update_policy()
+            if not policy["enabled"]:
+                self._set_status("автообновления запрещены владельцем")
+                return
             self._set_status("проверяю обновления…")
             api = f"https://api.github.com/repos/{self.REPO}/releases/latest"
             release = json.loads(self._download(api, 2_000_000).decode("utf-8"))
@@ -1871,10 +2007,7 @@ class ReleaseUpdater:
             with open(tmp, "w", encoding="utf-8", newline="\n") as f:
                 f.write(code)
             os.replace(tmp, pending)
-            enabled = bool(self.app.update_sw.get())
-            state = ("готово к установке при следующем запуске" if enabled
-                     else "скачано; включите автоустановку для применения")
-            self._set_status(f"доступна версия {remote} · {state}")
+            self._set_status(f"доступна версия {remote} · будет установлена при следующем запуске")
         except Exception as ex:
             log_note("Проверка обновлений: " + str(ex))
             self._set_status("не удалось проверить обновления")
@@ -2670,11 +2803,18 @@ class App(ctk.CTk):
 
         c = self.card("Версия")
         c = self.card("Обновления")
-        self.update_sw = self.switch(c, "Автоматически устанавливать обновления",
-                                     cfg.get("auto_install_updates", True), self.schedule_save)
-        self.hint(c, "Новые версии скачиваются в фоне. Если переключатель выключен, они не устанавливаются.")
+        self.update_owner_hint = self.hint(
+            c, "Автообновлениями для всех пользователей управляет владелец программы."
+        )
+        self.update_owner_slot = ctk.CTkFrame(c, fg_color="transparent")
+        self.update_owner_slot.pack(fill="x", padx=0, pady=(0, 2))
+        self.update_owner_sw = None
+        self.update_owner_status = self.hint(
+            c, "Переключатель владельца скрыт. Семь раз нажмите на строку версии для входа."
+        )
         self.ver_lbl = self.hint(c, f"Voice {APP_VERSION} · проверка при запуске")
         self.ver_lbl.bind("<Button-1>", lambda _e: self.unlock_click())
+        self.after(600, self.check_update_owner_access)
 
     def build_admin(self, tab):
         a = self.cfg_admin
@@ -2881,16 +3021,130 @@ class App(ctk.CTk):
         self.hint(self.admin_slot, "Добавляет вкладку «Админ»: свой сервер прямо в программе, управление "
                                    "участниками, объявления, чёрный список и журнал.")
 
+    def check_update_owner_access(self):
+        """Показывает управление только после проверки токена GitHub владельца."""
+        token = load_update_owner_token()
+        if not token:
+            return
+
+        def worker():
+            try:
+                if not verify_update_owner_token(token):
+                    raise PermissionError("Токен принадлежит не владельцу репозитория")
+                policy = read_update_policy()
+                self.after(0, lambda: self.show_update_owner_control(token, policy))
+            except Exception as ex:
+                log_note("Проверка владельца автообновлений: " + str(ex))
+                try:
+                    self.after(0, lambda: self.update_owner_hint.configure(
+                        text="Не удалось подтвердить владельца GitHub. Управление скрыто."
+                    ))
+                except Exception:
+                    pass
+
+        threading.Thread(target=worker, daemon=True, name="VoiceOwnerCheck").start()
+
+    def setup_update_owner(self):
+        prompt = (
+            "Введите GitHub Fine-grained token для аккаунта Armen1322. "
+            "Токену нужны права Contents: Read and write только для репозитория "
+            "Armen1322/voice-v-1.2.0. Токен хранится в Windows DPAPI."
+        )
+        token = ctk.CTkInputDialog(text=prompt, title="Вход владельца обновлений").get_input()
+        token = (token or "").strip()
+        if not token:
+            return
+        self.update_owner_hint.configure(text="Проверяю GitHub-аккаунт…")
+
+        def worker():
+            try:
+                if not verify_update_owner_token(token):
+                    raise PermissionError("GitHub подтвердил другой аккаунт. Нужен Armen1322.")
+                save_update_owner_token(token)
+                policy = read_update_policy()
+                self.after(0, lambda: self.show_update_owner_control(token, policy))
+            except Exception as ex:
+                message = str(ex)
+                try:
+                    self.after(0, lambda: self.update_owner_hint.configure(
+                        text="Вход не выполнен: " + message
+                    ))
+                except Exception:
+                    pass
+                log_note("Вход владельца автообновлений: " + message)
+
+        threading.Thread(target=worker, daemon=True, name="VoiceOwnerLogin").start()
+
+    def show_update_owner_control(self, token, policy):
+        self._update_owner_token = token
+        self.update_owner_hint.configure(
+            text=f"Владелец подтверждён: @{OWNER_LOGIN}. Переключатель управляет всеми пользователями."
+        )
+        if self.update_owner_sw is None:
+            self.update_owner_sw = self.switch(
+                self.update_owner_slot,
+                "Разрешить автообновления всем пользователям",
+                bool(policy.get("enabled", False)),
+                self.on_update_policy_change,
+            )
+        elif policy.get("enabled", False):
+            self.update_owner_sw.select()
+        else:
+            self.update_owner_sw.deselect()
+        state = "разрешены" if policy.get("enabled", False) else "запрещены"
+        self.update_owner_status.configure(
+            text=f"Сейчас автообновления {state}. Изменение действует при следующей проверке."
+        )
+
+    def on_update_policy_change(self):
+        if self.update_owner_sw is None or not getattr(self, "_update_owner_token", None):
+            return
+        enabled = bool(self.update_owner_sw.get())
+        self.update_owner_sw.configure(state="disabled")
+        self.update_owner_status.configure(text="Сохраняю общее разрешение на GitHub…")
+
+        def worker():
+            try:
+                policy = write_update_policy(self._update_owner_token, enabled)
+                error = None
+            except Exception as ex:
+                policy = {"enabled": not enabled}
+                error = str(ex)
+
+            def finish():
+                if error:
+                    if policy["enabled"]:
+                        self.update_owner_sw.select()
+                    else:
+                        self.update_owner_sw.deselect()
+                    self.update_owner_status.configure(
+                        text="Не удалось сохранить настройку: " + error
+                    )
+                else:
+                    state = "разрешены" if enabled else "запрещены"
+                    self.update_owner_status.configure(
+                        text=f"Готово. Автообновления {state} для всех пользователей."
+                    )
+                self.update_owner_sw.configure(state="normal")
+
+            try:
+                self.after(0, finish)
+            except Exception:
+                pass
+
+        threading.Thread(target=worker, daemon=True, name="VoicePolicyWrite").start()
+
     def unlock_click(self):
-        """Семь быстрых нажатий на строку с версией открывают режим администратора (только на этом компьютере)."""
+        """Семь быстрых нажатий открывают локальный режим администратора и вход владельца обновлений."""
         now = time.time()
         self._unlock_clicks = [t for t in self._unlock_clicks if now - t < 4] + [now]
-        if len(self._unlock_clicks) >= 7 and self.admin_sw is None:
+        if len(self._unlock_clicks) >= 7:
             self._unlock_clicks = []
-            if grant_admin():
+            if self.admin_sw is None and grant_admin():
                 self.add_admin_switch(False)
-                self.notify("Администратор", "Режим администратора разблокирован. Включите его в «Запуск».",
-                            GREEN, None, force=True)
+                self.notify("Администратор", "Режим администратора разблокирован.", GREEN, None, force=True)
+            if not getattr(self, "_update_owner_token", None):
+                self.setup_update_owner()
 
     def refresh_vpn_label(self):
         if self.vpn_path and os.path.exists(self.vpn_path):
@@ -3049,7 +3303,6 @@ class App(ctk.CTk):
                     muted=sorted(e.peer_muted), fx=bool(self.fx_sw.get()),
                     fx_volume=round(float(self.fxvol_s.get()), 3), toasts=bool(self.toast_sw.get()),
                     auto_connect=bool(self.auto_sw.get()), vpn=bool(self.vpn_sw.get()),
-                    auto_install_updates=bool(self.update_sw.get()),
                     vpn_path=self.vpn_path, chat_bg=self.chat_bg_path,
                     admin_mode=self.admin_built, admin=dict(self.admin_settings()))
 
