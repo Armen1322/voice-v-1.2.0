@@ -29,15 +29,16 @@ import sys
 import threading
 import time
 import traceback
-import urllib.error
 import urllib.request
+import uuid
+import mimetypes
 import tkinter as tk
-from PIL import Image, ImageEnhance, ImageOps, ImageTk
+from PIL import Image, ImageEnhance, ImageOps, ImageTk, ImageGrab
 
 # Версия программы. Увеличивайте её при каждом обновлении (1.1.0 -> 1.1.1 -> 1.2.0).
-APP_VERSION = "1.5.3"
-# Репозиторий на GitHub для автообновлений, в формате "ЛОГИН/ИМЯ". Пусто = обновления выключены.
-GITHUB_REPO = "Armen1322/voice-v-1.2.0"
+APP_VERSION = "1.5.8"
+# Автообновления внутри Voice отключены. Выпуск и установка обновлений — отдельными скриптами.
+GITHUB_REPO = "Armen1322/voice-v-1.2.0"  # только URL фонового изображения; автообновлений нет
 
 def resource_path(name):
     """Путь к ресурсу как при обычном запуске, так и внутри PyInstaller."""
@@ -50,13 +51,16 @@ def resource_path(name):
 HELLO, AUDIO, OK, BAD_PASSWORD, BYE = 0, 1, 2, 3, 4
 STATE, HELLO2, CHAT_SEND, CHAT, KICKED, SOUND = 5, 6, 7, 8, 9, 10
 AVATAR_SET, AVATAR = 11, 12
+CHAT_DELETE, CHAT_DELETED = 13, 14
 AVATAR_MAX_BYTES = 6000
 SOUND_EXTENSIONS = (".wav", ".mp3", ".ogg", ".flac", ".m4a", ".aac", ".opus", ".wma", ".aiff")
 SOUND_CHUNK = 2800
 SOUND_MAX_BYTES = 180_000
 SYSTEM_SID = 255
-KIND_USER, KIND_SYSTEM, KIND_ANNOUNCE = 0, 1, 2
-CHAT_LIMIT = 300  # символов в сообщении
+KIND_USER, KIND_SYSTEM, KIND_ANNOUNCE, KIND_FILE, KIND_DELETED = 0, 1, 2, 3, 4
+CHAT_LIMIT = 300
+FILE_MAX_BYTES = 250 * 1024 * 1024
+FILE_MAGIC = b"VUP1"
 
 
 def _data_dir():
@@ -140,6 +144,10 @@ class VoiceServer:
         self.sound_times = {}
         self.sound_transfers = {}
         self.saved_avatars = {}
+        self.file_sock = None
+        self.file_thread = None
+        self.file_dir = os.path.join(DATA_DIR, "attachments")
+        os.makedirs(self.file_dir, exist_ok=True)
         self._load_state()
 
     # -- журнал и сохранение
@@ -180,18 +188,27 @@ class VoiceServer:
         if self.running:
             return
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        file_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
             sock.bind(("0.0.0.0", self.port))
+            file_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            file_sock.bind(("0.0.0.0", self.port))
+            file_sock.listen(16)
+            file_sock.settimeout(0.5)
         except OSError:
             sock.close()
+            file_sock.close()
             raise
         sock.settimeout(0.5)
         self.sock = sock
+        self.file_sock = file_sock
         self.running = True
         self.started = time.time()
         self.thread = threading.Thread(target=self._loop, daemon=True)
+        self.file_thread = threading.Thread(target=self._file_loop, daemon=True)
         self.thread.start()
-        self.log(f"Сервер запущен, UDP-порт {self.port}")
+        self.file_thread.start()
+        self.log(f"Сервер запущен, UDP/TCP-порт {self.port}")
 
     def stop(self):
         if not self.running:
@@ -206,10 +223,129 @@ class VoiceServer:
             self.sock.close()
         except OSError:
             pass
+        try:
+            if self.file_sock:
+                self.file_sock.close()
+        except OSError:
+            pass
+        if self.file_thread is not None:
+            self.file_thread.join(timeout=2.0)
         with self.lock:
             self.clients.clear()
             self._save_state()
         self.log("Сервер остановлен")
+
+    # -- передача вложений по TCP (надёжно, в отличие от UDP-пакетов чата)
+    @staticmethod
+    def _recv_exact(conn, size):
+        chunks = []
+        left = size
+        while left:
+            part = conn.recv(min(left, 1024 * 1024))
+            if not part:
+                raise ConnectionError("Соединение прервано")
+            chunks.append(part)
+            left -= len(part)
+        return b"".join(chunks)
+
+    def _file_loop(self):
+        while self.running:
+            try:
+                conn, addr = self.file_sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=self._file_client, args=(conn, addr), daemon=True).start()
+
+    def _file_client(self, conn, addr):
+        temp_path = None
+        try:
+            conn.settimeout(600)
+            if self._recv_exact(conn, 4) != FILE_MAGIC:
+                return
+            op = self._recv_exact(conn, 1)[0]
+            sid = self._recv_exact(conn, 1)[0]
+            with self.lock:
+                allowed = any(c.get("sid") == sid and c.get("ip") == addr[0]
+                              for c in self.clients.values())
+            if not allowed:
+                conn.sendall(b"\x01")
+                return
+            if op == 1:  # upload
+                size = struct.unpack("!Q", self._recv_exact(conn, 8))[0]
+                name_len = struct.unpack("!H", self._recv_exact(conn, 2))[0]
+                expected = self._recv_exact(conn, 64).decode("ascii", "ignore").lower()
+                filename = os.path.basename(self._recv_exact(conn, name_len).decode("utf-8", "replace"))
+                filename = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", filename).strip(" .")[:180] or "file"
+                if not 0 < size <= FILE_MAX_BYTES or not 1 <= name_len <= 512:
+                    conn.sendall(b"\x01")
+                    return
+                file_id = uuid.uuid4().hex
+                final_path = os.path.join(self.file_dir, file_id + ".bin")
+                temp_path = final_path + ".part"
+                digest = hashlib.sha256()
+                left = size
+                with open(temp_path, "wb") as f:
+                    while left:
+                        block = conn.recv(min(1024 * 1024, left))
+                        if not block:
+                            raise ConnectionError("Файл передан не полностью")
+                        f.write(block)
+                        digest.update(block)
+                        left -= len(block)
+                actual = digest.hexdigest()
+                if actual != expected:
+                    raise ValueError("Контрольная сумма файла не совпала")
+                os.replace(temp_path, final_path)
+                meta = {"id": file_id, "name": filename, "size": size,
+                        "sha256": actual, "mime": mimetypes.guess_type(filename)[0] or "application/octet-stream"}
+                with open(os.path.join(self.file_dir, file_id + ".json"), "w", encoding="utf-8") as f:
+                    json.dump(meta, f, ensure_ascii=False)
+                conn.sendall(b"\x00")
+                with self.lock:
+                    sender = next((c for c in self.clients.values() if c.get("sid") == sid), None)
+                    if sender:
+                        self._add_message(KIND_FILE, sid, sender["name"], json.dumps(meta, ensure_ascii=False))
+                        self._save_state()
+                        self.log(f"[файл] {sender['name']}: {filename} ({size} байт)")
+            elif op == 2:  # download
+                id_len = self._recv_exact(conn, 1)[0]
+                file_id = self._recv_exact(conn, id_len).decode("ascii", "ignore")
+                if not re.fullmatch(r"[0-9a-f]{32}", file_id):
+                    conn.sendall(b"\x01")
+                    return
+                meta_path = os.path.join(self.file_dir, file_id + ".json")
+                file_path = os.path.join(self.file_dir, file_id + ".bin")
+                with open(meta_path, encoding="utf-8") as f:
+                    meta = json.load(f)
+                if not os.path.isfile(file_path):
+                    conn.sendall(b"\x01")
+                    return
+                name = meta["name"].encode("utf-8")
+                conn.sendall(b"\x00" + struct.pack("!QH", int(meta["size"]), len(name)) +
+                             str(meta["sha256"]).encode("ascii") + name)
+                with open(file_path, "rb") as f:
+                    for block in iter(lambda: f.read(1024 * 1024), b""):
+                        conn.sendall(block)
+            else:
+                conn.sendall(b"\x01")
+        except Exception as ex:
+            log_note("Ошибка передачи файла: " + str(ex))
+            try:
+                conn.sendall(b"\x01")
+            except OSError:
+                pass
+        finally:
+            if temp_path:
+                try:
+                    os.remove(temp_path)
+                except OSError:
+                    pass
+            try:
+                conn.close()
+            except OSError:
+                pass
 
     # -- сеть
     def _send(self, addr, data):
@@ -262,6 +398,8 @@ class VoiceServer:
                     oc["bytes_out"] += len(out) + 28
         elif kind == CHAT_SEND:
             self._chat_in(c, data, now)
+        elif kind == CHAT_DELETE:
+            self._delete_chat_message(c, data)
         elif kind == SOUND:
             # Пакет звуковой панели: сервер пересылает его всем остальным участникам.
             if c["legacy"] or len(data) < 10 or len(data) > SOUND_CHUNK + 9:
@@ -429,6 +567,22 @@ class VoiceServer:
         missing = [m for m in self.history if m["id"] > last_chat][-30:]
         for m in missing:
             self._send(addr, self._pack_chat(m, replay=(now - m["t"] > 20)))
+
+    def _delete_chat_message(self, c, data):
+        if len(data) != 5:
+            return
+        mid = struct.unpack("!I", data[1:5])[0]
+        message = next((m for m in self.history if int(m.get("id", 0)) == mid), None)
+        if not message or message.get("kind") not in (KIND_USER, KIND_FILE) or int(message.get("sid", -1)) != int(c["sid"]):
+            return
+        message["kind"] = KIND_DELETED
+        message["text"] = "Сообщение удалено"
+        packet = bytes([CHAT_DELETED]) + struct.pack("!I", mid)
+        for addr, client in self.clients.items():
+            if not client.get("legacy"):
+                self._send(addr, packet)
+        self._save_state()
+        self.log(f"[чат] сообщение {mid} удалено автором {c['name']}")
 
     def _chat_in(self, c, data, now):
         if len(data) < 6:
@@ -1017,6 +1171,110 @@ class Engine:
     def _send_chat_packet(self, cid, text):
         self._sendto(bytes([CHAT_SEND]) + struct.pack("!I", cid) + text.encode("utf-8"))
 
+    def delete_chat_message(self, message_id):
+        # SID 0 — полноценный идентификатор первого участника, а не признак
+        # отсутствия подключения. Проверять нужно именно None.
+        if not self.connected or self.my_sid is None:
+            return False
+        try:
+            packet = bytes([CHAT_DELETE]) + struct.pack("!I", int(message_id))
+        except (TypeError, ValueError, struct.error):
+            return False
+        return self._sendto(packet)
+
+    def upload_attachment(self, path):
+        if not self.connected or self.my_sid is None:
+            return False, "Сначала подключитесь к серверу"
+        try:
+            size = os.path.getsize(path)
+            if not 0 < size <= FILE_MAX_BYTES:
+                return False, f"Размер файла должен быть не больше {FILE_MAX_BYTES // (1024 * 1024)} МБ"
+            filename = os.path.basename(path)
+            name = filename.encode("utf-8")
+            if len(name) > 512:
+                return False, "Слишком длинное имя файла"
+            digest = hashlib.sha256()
+            with open(path, "rb") as f:
+                for block in iter(lambda: f.read(1024 * 1024), b""):
+                    digest.update(block)
+            sock = socket.create_connection((self.host, self.port), timeout=30)
+            try:
+                sock.settimeout(600)
+                sock.sendall(FILE_MAGIC + bytes([1, int(self.my_sid)]) +
+                             struct.pack("!QH", size, len(name)) +
+                             digest.hexdigest().encode("ascii") + name)
+                with open(path, "rb") as f:
+                    for block in iter(lambda: f.read(1024 * 1024), b""):
+                        sock.sendall(block)
+                result = sock.recv(1)
+                if result != b"\x00":
+                    return False, "Сервер не принял файл"
+            finally:
+                sock.close()
+            return True, "Файл отправлен"
+        except Exception as ex:
+            return False, f"Не удалось отправить файл: {ex}"
+
+    def download_attachment(self, meta, destination):
+        if not self.connected or self.my_sid is None:
+            return False, "Сначала подключитесь к серверу"
+        try:
+            file_id = str(meta.get("id", ""))
+            if not re.fullmatch(r"[0-9a-f]{32}", file_id):
+                return False, "Некорректный идентификатор файла"
+            sock = socket.create_connection((self.host, self.port), timeout=30)
+            try:
+                sock.settimeout(600)
+                raw_id = file_id.encode("ascii")
+                sock.sendall(FILE_MAGIC + bytes([2, int(self.my_sid), len(raw_id)]) + raw_id)
+                status = sock.recv(1)
+                if status != b"\x00":
+                    return False, "Файл недоступен на сервере"
+                header = self._recv_exact(sock, 8 + 2 + 64)
+                size, name_len = struct.unpack("!QH", header[:10])
+                expected = header[10:74].decode("ascii", "ignore").lower()
+                filename = self._recv_exact(sock, name_len).decode("utf-8", "replace")
+                if size > FILE_MAX_BYTES:
+                    return False, "Файл превышает допустимый размер"
+                digest = hashlib.sha256()
+                left = size
+                temp = destination + ".part"
+                try:
+                    with open(temp, "wb") as f:
+                        while left:
+                            block = sock.recv(min(1024 * 1024, left))
+                            if not block:
+                                raise ConnectionError("Загрузка прервалась")
+                            f.write(block)
+                            digest.update(block)
+                            left -= len(block)
+                    if digest.hexdigest() != expected:
+                        raise ValueError("Контрольная сумма не совпала")
+                    os.replace(temp, destination)
+                except Exception:
+                    try:
+                        os.remove(temp)
+                    except OSError:
+                        pass
+                    raise
+            finally:
+                sock.close()
+            return True, f"Файл сохранён: {destination}"
+        except Exception as ex:
+            return False, f"Не удалось скачать файл: {ex}"
+
+    @staticmethod
+    def _recv_exact(sock, size):
+        chunks = []
+        left = size
+        while left:
+            block = sock.recv(min(left, 65536))
+            if not block:
+                raise ConnectionError("Соединение прервано")
+            chunks.append(block)
+            left -= len(block)
+        return b"".join(chunks)
+
     def set_avatar(self, path):
         try:
             with Image.open(path) as im:
@@ -1109,7 +1367,7 @@ class Engine:
         kind &= 0x7F
         name = data[20:20 + nl].decode("utf-8", "replace")
         text = data[20 + nl:].decode("utf-8", "replace")
-        mine = kind == KIND_USER and sid == self.my_sid
+        mine = kind in (KIND_USER, KIND_FILE) and sid == self.my_sid
         if mine:
             self.outbox.pop(cid, None)  # эхо сервера = подтверждение доставки
         if mid in self.chat_seen:
@@ -1240,6 +1498,8 @@ class Engine:
                 self._on_state(json.loads(data[1:].decode("utf-8")))
             elif kind == CHAT:
                 self._on_chat(data)
+            elif kind == CHAT_DELETED and len(data) == 5:
+                self.events.append(("chat_deleted", struct.unpack("!I", data[1:5])[0]))
             elif kind == SOUND:
                 self._on_sound(data)
             elif kind == AVATAR:
@@ -1336,240 +1596,6 @@ def load_settings():
         except (OSError, ValueError):
             continue
     return {}
-
-
-class Updater:
-    """Проверяет GitHub, обновляет код и при необходимости весь EXE."""
-
-    def __init__(self):
-        self.base = os.environ.get("VOICE_UPDATE_BASE") or (
-            f"https://raw.githubusercontent.com/{GITHUB_REPO}/main" if GITHUB_REPO else "")
-        self.base = self.base.rstrip("/")
-        self.status = ""
-        self.pending = None
-        self.busy = False
-        self.pending_exe = False
-        frozen = getattr(sys, "frozen", False) or bool(os.environ.get("VOICE_UPDATE_FORCE"))
-        self.enabled = bool(frozen and self.base)
-        if not frozen:
-            self.status = "Автообновление работает в собранной программе (exe)"
-        elif not self.base:
-            self.status = "Обновления не настроены"
-
-    @staticmethod
-    def _vt(value):
-        return tuple(int(x) for x in str(value).strip().split("."))
-
-    @staticmethod
-    def _request(url, limit=200_000_000):
-        req = urllib.request.Request(url, headers={"User-Agent": "VoiceChat-Updater"})
-        with urllib.request.urlopen(req, timeout=60) as response:
-            data = response.read(limit + 1)
-        if len(data) > limit:
-            raise ValueError("Файл обновления слишком большой")
-        return data
-
-    def _fetch(self, name, limit=2_000_000):
-        return self._request(f"{self.base}/{name}", limit)
-
-    def check(self):
-        if not self.enabled or self.busy:
-            return
-        self.busy = True
-        threading.Thread(target=self._run, daemon=True).start()
-
-    def _installed_exe_version(self):
-        # Новый одnofайловый EXE содержит build_version.txt.
-        try:
-            with open(resource_path("build_version.txt"), encoding="utf-8") as f:
-                return f.read().strip()
-        except OSError:
-            # Старые сборки не содержат маркер, поэтому считаются требующими обновления.
-            return "0.0.0"
-
-    @staticmethod
-    def _stage_exe(raw, remote, expected_hash):
-        if not getattr(sys, "frozen", False):
-            return False
-        if not expected_hash or hashlib.sha256(raw).hexdigest().lower() != str(expected_hash).lower():
-            raise ValueError("не совпала контрольная сумма EXE")
-        if not sys.platform.startswith("win"):
-            return False
-
-        target = os.path.abspath(sys.executable)
-        if os.path.basename(target).lower() != "voice.exe":
-            raise ValueError("автообновление EXE поддерживается для Voice.exe")
-
-        os.makedirs(UPDATE_DIR, exist_ok=True)
-        os.makedirs(DATA_DIR, exist_ok=True)
-
-        staged = os.path.join(UPDATE_DIR, "Voice.exe.new")
-        temp = staged + ".tmp"
-        log_path = os.path.join(DATA_DIR, "update.log")
-        started_path = os.path.join(DATA_DIR, "started_version.txt")
-
-        with open(temp, "wb") as f:
-            f.write(raw)
-        os.replace(temp, staged)
-
-        def ps_quote(value):
-            return "'" + str(value).replace("'", "''") + "'"
-
-        pid = os.getpid()
-        expected = str(expected_hash).lower()
-
-        ps_script = (
-            "$ErrorActionPreference = 'Stop'\n"
-            "$log = " + ps_quote(log_path) + "\n"
-            "$target = " + ps_quote(target) + "\n"
-            "$staged = " + ps_quote(staged) + "\n"
-            "$expected = " + ps_quote(expected) + "\n"
-            "$expectedVersion = " + ps_quote(remote) + "\n"
-            "$started = " + ps_quote(started_path) + "\n"
-            "$voicePid = " + str(pid) + "\n"
-            "$backup = $target + '.bak'\n"
-            "$temp = $target + '.update'\n"
-            "$failed = $target + '.failed'\n"
-            "$replaced = $false\n"
-            "$newProcess = $null\n"
-            "function Write-UpdateLog([string]$message) {\n"
-            "  Add-Content -LiteralPath $log -Value \"$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') $message\" -Encoding UTF8\n"
-            "}\n"
-            "try {\n"
-            "  Write-UpdateLog 'Updater started'\n"
-            "  $deadline = (Get-Date).AddSeconds(40)\n"
-            "  while (Get-Process -Id $voicePid -ErrorAction SilentlyContinue) {\n"
-            "    if ((Get-Date) -ge $deadline) {\n"
-            "      throw 'Timeout: old Voice process did not exit'\n"
-            "    }\n"
-            "    Start-Sleep -Milliseconds 300\n"
-            "  }\n"
-            "  Write-UpdateLog 'Old process exited'\n"
-            "  $actual = (Get-FileHash -LiteralPath $staged -Algorithm SHA256).Hash.ToLower()\n"
-            "  if ($actual -ne $expected) { throw 'Staged EXE SHA256 mismatch' }\n"
-            "  if (Test-Path $temp) { Remove-Item $temp -Force }\n"
-            "  Copy-Item -LiteralPath $staged -Destination $temp -Force\n"
-            "  $copied = (Get-FileHash -LiteralPath $temp -Algorithm SHA256).Hash.ToLower()\n"
-            "  if ($copied -ne $expected) { throw 'Temporary EXE SHA256 mismatch' }\n"
-            "  if (Test-Path $backup) { Remove-Item $backup -Force }\n"
-            "  if (Test-Path $failed) { Remove-Item $failed -Force }\n"
-            "  [System.IO.File]::Replace($temp, $target, $backup, $true)\n"
-            "  $replaced = $true\n"
-            "  Write-UpdateLog 'EXE replaced; backup created'\n"
-            "  $installed = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash.ToLower()\n"
-            "  if ($installed -ne $expected) { throw 'Installed EXE SHA256 mismatch' }\n"
-            "  $workDir = Split-Path -LiteralPath $target -Parent\n"
-            "  Remove-Item -LiteralPath $started -Force -ErrorAction SilentlyContinue\n"
-            "  $newProcess = Start-Process -FilePath $target -WorkingDirectory $workDir -PassThru\n"
-            "  if (-not $newProcess) { throw 'New Voice process did not start' }\n"
-            "  $deadline = (Get-Date).AddSeconds(30)\n"
-            "  $ready = $false\n"
-            "  while ((Get-Date) -lt $deadline) {\n"
-            "    if (Test-Path -LiteralPath $started) {\n"
-            "      $startedVersion = (Get-Content -LiteralPath $started -Raw).Trim()\n"
-            "      if ($startedVersion -eq $expectedVersion) { $ready = $true; break }\n"
-            "    }\n"
-            "    if ($newProcess.HasExited) { throw 'New Voice exited before startup confirmation' }\n"
-            "    Start-Sleep -Milliseconds 300\n"
-            "  }\n"
-            "  if (-not $ready) { throw 'Voice startup confirmation timed out' }\n"
-            "  Write-UpdateLog 'New Voice startup confirmed'\n"
-            "  Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue\n"
-            "  Write-UpdateLog 'Update completed; previous EXE kept as backup'\n"
-            "} catch {\n"
-            "  Write-UpdateLog ('ERROR: ' + $_.Exception.ToString())\n"
-            "  if ($newProcess -and -not $newProcess.HasExited) {\n"
-            "    Stop-Process -Id $newProcess.Id -Force -ErrorAction SilentlyContinue\n"
-            "  }\n"
-            "  if ($replaced -and (Test-Path $backup)) {\n"
-            "    try {\n"
-            "      [System.IO.File]::Replace($backup, $target, $failed, $true)\n"
-            "      Remove-Item -LiteralPath $failed -Force -ErrorAction SilentlyContinue\n"
-            "      Write-UpdateLog 'Previous EXE restored'\n"
-            "    } catch {\n"
-            "      Write-UpdateLog ('ROLLBACK ERROR: ' + $_.Exception.ToString())\n"
-            "    }\n"
-            "  }\n"
-            "  exit 1\n"
-            "}\n"
-        )
-
-        encoded = base64.b64encode(ps_script.encode("utf-16le")).decode("ascii")
-        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
-
-        subprocess.Popen(
-            [
-                "powershell.exe", "-NoProfile",
-                "-ExecutionPolicy", "Bypass",
-                "-EncodedCommand", encoded
-            ],
-            creationflags=flags,
-            close_fds=True
-        )
-        return True
-
-    def _run(self):
-        try:
-            self.status = "Проверяю обновления на GitHub…"
-            info = json.loads(self._fetch("version.json").decode("utf-8"))
-            remote = str(info["version"])
-            local_newer = self._vt(remote) < self._vt(APP_VERSION)
-
-            # Сначала обновляем Python-код: это позволяет старому загрузчику
-            # перейти на новую логику полного обновления EXE.
-            if self._vt(remote) > self._vt(APP_VERSION):
-                try:
-                    with open(os.path.join(UPDATE_DIR, "bad.txt"), encoding="utf-8") as f:
-                        if f.read().strip() == remote:
-                            self.status = f"Версия {remote} ранее не запустилась, пропускаю"
-                            return
-                except OSError:
-                    pass
-                raw_code = self._fetch(os.path.basename(str(info.get("file", "voicechat.py"))))
-                code = raw_code.decode("utf-8").replace("\r\n", "\n")
-                if hashlib.sha256(code.encode("utf-8")).hexdigest() != str(info["sha256"]).lower():
-                    raise ValueError("не совпала контрольная сумма voicechat.py")
-                match = re.search(r'^APP_VERSION\s*=\s*"([^"]+)"', code, re.M)
-                if not match or match.group(1) != remote:
-                    raise ValueError("версия внутри voicechat.py не совпала")
-                compile(code, "voicechat.py", "exec")
-                os.makedirs(UPDATE_DIR, exist_ok=True)
-                tmp = os.path.join(UPDATE_DIR, "voicechat.py.tmp")
-                with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-                    f.write(code)
-                os.replace(tmp, os.path.join(UPDATE_DIR, "voicechat.py"))
-                self.pending = remote
-
-            # EXE загружается из GitHub Release. Это отдельный шаг от обновления кода.
-            exe_url = info.get("exe_url")
-            exe_hash = info.get("exe_sha256")
-            if exe_url and exe_hash and not local_newer:
-                installed = self._installed_exe_version()
-                if self._vt(installed) < self._vt(remote):
-                    self.status = f"Скачиваю полное обновление Voice {remote}…"
-                    raw_exe = self._request(str(exe_url))
-                    if self._stage_exe(raw_exe, remote, exe_hash):
-                        self.pending_exe = True
-                        self.pending = remote
-                        self.status = (f"Voice {remote} загружен. Закройте программу — "
-                                       "обновление установится и Voice запустится снова.")
-                        return
-
-            if self.pending:
-                self.status = f"Код версии {remote} загружен. Перезапустите программу."
-            elif local_newer:
-                self.status = f"У вас более новая версия ({APP_VERSION})"
-            else:
-                self.status = f"У вас последняя версия ({APP_VERSION})"
-        except urllib.error.HTTPError as ex:
-            self.status = ("В репозитории нет version.json" if ex.code == 404
-                           else f"GitHub ответил ошибкой {ex.code}")
-        except urllib.error.URLError:
-            self.status = "Нет связи с GitHub, попробую в следующий раз"
-        except Exception as ex:  # noqa: BLE001
-            self.status = f"Не удалось обновиться: {ex}"
-        finally:
-            self.busy = False
 
 
 def find_radmin():
@@ -1804,7 +1830,6 @@ class App(ctk.CTk):
         self._unlock_clicks = []
         load_rnnoise()
         self.engine = e = Engine()
-        self.updater = Updater()
         self.server = None
         self.toasts = []
         self.unread = 0
@@ -1885,8 +1910,6 @@ class App(ctk.CTk):
                 f.write(APP_VERSION)
         except OSError:
             pass
-        if self.updater.enabled:
-            self.after(3000, self.updater.check)  # проверка в фоне через 3 секунды после запуска
         if self.admin_mode and self.cfg_admin.get("autostart"):
             self.admin_start()
         self.vpn_result = None
@@ -1915,6 +1938,23 @@ class App(ctk.CTk):
         self.chat_bg_items = []
         self._chat_bg_item = None
         self._chat_y = 14
+        self._chat_select = None
+        self._chat_file_meta = {}
+        self._chat_image_photos = {}  # удерживаем ссылки на миниатюры Tk
+        self._chat_image_paths = {}   # локальный кэш полученных изображений
+        self._chat_image_loading = set()
+        self._chat_rendered_messages = []
+        self._chat_hidden_ids = set()
+        self._chat_hidden_file = os.path.join(DATA_DIR, "chat_hidden.json")
+        try:
+            with open(self._chat_hidden_file, encoding="utf-8") as f:
+                self._chat_hidden_ids = {int(x) for x in json.load(f)}
+        except (OSError, ValueError, TypeError):
+            self._chat_hidden_ids = set()
+        self._first_unread_id = None
+        self._chat_unread_marker = None
+        self.chat_attachment_dir = os.path.join(DATA_DIR, "attachments")
+        os.makedirs(self.chat_attachment_dir, exist_ok=True)
 
         tools = ctk.CTkFrame(tab, fg_color="transparent")
         tools.pack(fill="x", padx=2, pady=(2, 4))
@@ -1922,11 +1962,19 @@ class App(ctk.CTk):
                       corner_radius=9, fg_color=FIELD, hover_color=FIELD_HOVER,
                       font=self.f_small, text_color=TEXT,
                       command=self.choose_chat_background).pack(side="left")
-        ctk.CTkButton(tools, text="Сбросить", width=80, height=28,
+        ctk.CTkButton(tools, text="Сбросить", width=72, height=28,
                       corner_radius=9, fg_color=FIELD, hover_color=FIELD_HOVER,
                       font=self.f_small, text_color=TEXT,
-                      command=self.reset_chat_background).pack(side="left", padx=6)
-        ctk.CTkButton(tools, text="Папка звуков", width=105, height=28,
+                      command=self.reset_chat_background).pack(side="left", padx=5)
+        self.chat_unread_jump_btn = ctk.CTkButton(
+            tools, text="Новые сообщения", width=125, height=28, corner_radius=9,
+            fg_color=ACCENT, hover_color=ACCENT_HOVER, font=self.f_small,
+            command=self.jump_to_unread)
+        self.chat_unread_jump_btn.pack(side="left", padx=(4, 0))
+        ctk.CTkButton(tools, text="↓ Вниз", width=68, height=28, corner_radius=9,
+                      fg_color=FIELD, hover_color=FIELD_HOVER, font=self.f_small,
+                      command=self.chat_scroll_bottom).pack(side="left", padx=(5, 0))
+        ctk.CTkButton(tools, text="Папка звуков", width=100, height=28,
                       corner_radius=9, fg_color=FIELD, hover_color=FIELD_HOVER,
                       font=self.f_small, text_color=TEXT,
                       command=self.open_sounds_folder).pack(side="right")
@@ -1934,24 +1982,34 @@ class App(ctk.CTk):
         os.makedirs(self.sound_folder, exist_ok=True)
         self.sound_panel = ctk.CTkScrollableFrame(tab, height=86, fg_color="#171D2A", corner_radius=14,
                                                   orientation="horizontal")
-        self.sound_panel.pack(fill="x", padx=2, pady=(0, 5))
         self.refresh_sound_buttons()
-        ctk.CTkButton(tools, text="＋ Добавить звук", width=125, height=28,
+        self.sound_toggle_btn = ctk.CTkButton(
+            tools, text="♫ Звуки ▸", width=92, height=28, corner_radius=9,
+            fg_color=FIELD, hover_color=FIELD_HOVER, font=self.f_small, text_color=TEXT,
+            command=self.toggle_sound_panel)
+        self.sound_toggle_btn.pack(side="right", padx=(0, 6))
+        ctk.CTkButton(tools, text="＋ Добавить звук", width=112, height=28,
                       corner_radius=9, fg_color=FIELD, hover_color=FIELD_HOVER,
                       font=self.f_small, text_color=TEXT,
                       command=self.add_sound_file).pack(side="right", padx=(0, 6))
+        self.sound_panel_visible = False
 
-        reactions = ctk.CTkFrame(tab, fg_color="transparent")
-        reactions.pack(fill="x", padx=2, pady=(0, 2))
-        ctk.CTkLabel(reactions, text="Быстрые реакции:", font=self.f_small, text_color=MUTED).pack(side="left", padx=(2, 6))
-        for emoji in ("👍", "😂", "❤️", "🔥", "👀"):
-            ctk.CTkButton(reactions, text=emoji, width=34, height=27, corner_radius=8,
+        self.reactions = ctk.CTkFrame(tab, fg_color="transparent")
+        ctk.CTkLabel(self.reactions, text="Смайлики:", font=self.f_small, text_color=MUTED).pack(side="left", padx=(2, 6))
+        for emoji in ("👍", "😂", "❤️", "🔥", "👀", "😊", "🎉", "🤔", "👏", "😎"):
+            ctk.CTkButton(self.reactions, text=emoji, width=32, height=28, corner_radius=8,
                           fg_color=FIELD, hover_color=FIELD_HOVER, font=self.f_text,
                           command=lambda value=emoji: self.send_reaction(value)).pack(side="left", padx=2)
+        self.emoji_toggle_btn = ctk.CTkButton(
+            tools, text="☺ Смайлы ▸", width=96, height=28, corner_radius=9,
+            fg_color=FIELD, hover_color=FIELD_HOVER, font=self.f_small, text_color=TEXT,
+            command=self.toggle_emoji_panel)
+        self.emoji_toggle_btn.pack(side="right", padx=(0, 6))
+        self.emoji_panel_visible = False
 
         chat_area = ctk.CTkFrame(tab, fg_color="transparent")
         chat_area.pack(fill="both", expand=True, padx=2, pady=(2, 6))
-        self.chat_canvas = tk.Canvas(chat_area, bg=BG, highlightthickness=0, bd=0)
+        self.chat_canvas = tk.Canvas(chat_area, bg=BG, highlightthickness=0, bd=0, takefocus=True)
         self.chat_canvas.pack(side="left", fill="both", expand=True)
         chat_scroll = ctk.CTkScrollbar(chat_area, command=self._chat_scroll_command)
         chat_scroll.pack(side="right", fill="y")
@@ -1959,16 +2017,341 @@ class App(ctk.CTk):
         self.chat_canvas.configure(yscrollcommand=self._chat_yscroll)
         self.chat_canvas.bind("<Configure>", self._chat_resize)
         self.chat_canvas.bind("<MouseWheel>", lambda e: self._chat_scroll_command("scroll", int(-e.delta / 120), "units"))
+        self.chat_canvas.bind("<Button-1>", self._chat_select_start)
+        self.chat_canvas.bind("<B1-Motion>", self._chat_select_drag)
+        self.chat_canvas.bind("<Control-c>", self._copy_chat_selection)
+        self.chat_canvas.bind("<Control-C>", self._copy_chat_selection)
+        self.chat_canvas.bind("<Control-a>", self._select_all_chat_text)
+        self.chat_canvas.bind("<Control-A>", self._select_all_chat_text)
         self.refresh_chat_background()
+
         row = ctk.CTkFrame(tab, fg_color="transparent")
         row.pack(fill="x", pady=(0, 4))
-        row.grid_columnconfigure(0, weight=1)
+        row.grid_columnconfigure(1, weight=1)
+        self.chat_plus_btn = ctk.CTkButton(
+            row, text="+", width=42, height=40, corner_radius=12, fg_color=FIELD,
+            hover_color=FIELD_HOVER, font=ctk.CTkFont(family="Segoe UI", size=22, weight="bold"),
+            text_color=TEXT, command=self.open_attach_menu)
+        self.chat_plus_btn.grid(row=0, column=0, padx=(2, 6))
         self.chat_e = ctk.CTkEntry(row, placeholder_text="Сообщение…", height=40, corner_radius=12,
                                    fg_color=FIELD, border_width=0, font=self.f_text)
-        self.chat_e.grid(row=0, column=0, sticky="ew", padx=(2, 6))
+        self.chat_e.grid(row=0, column=1, sticky="ew", padx=(0, 6))
         self.chat_e.bind("<Return>", lambda _e: self.send_chat())
+        # CTkEntry содержит настоящий Tk Entry внутри себя. Горячие клавиши
+        # назначаем именно ему, чтобы они не терялись на внутреннем виджете.
+        self._chat_entry_widget = getattr(self.chat_e, "_entry", self.chat_e)
+        # Используем физические клавиши Ctrl+C/V/X/A, а не символы раскладки.
+        # Поэтому сочетания работают и при русской, и при английской раскладке.
+        self._chat_entry_widget.bind("<KeyPress>", self._entry_shortcut_dispatch, add="+")
+        self.chat_canvas.bind("<KeyPress>", self._chat_shortcut_dispatch, add="+")
         ctk.CTkButton(row, text="Отправить", width=100, height=40, corner_radius=12, fg_color=ACCENT,
-                      hover_color=ACCENT_HOVER, font=self.f_head, command=self.send_chat).grid(row=0, column=1)
+                      hover_color=ACCENT_HOVER, font=self.f_head, command=self.send_chat).grid(row=0, column=2)
+
+    def _entry_shortcut_dispatch(self, event):
+        if not (event.state & 0x4):
+            return
+        key = int(getattr(event, "keycode", 0))
+        # Windows virtual-key codes остаются одинаковыми при смене раскладки.
+        if key == 86:       # физическая V
+            return self._entry_paste(event)
+        if key == 67:       # физическая C
+            return self._entry_copy(event)
+        if key == 88:       # физическая X
+            return self._entry_cut(event)
+        if key == 65:       # физическая A
+            return self._entry_select_all(event)
+
+    def _chat_shortcut_dispatch(self, event):
+        if event.state & 0x4 and int(getattr(event, "keycode", 0)) == 67:
+            return self._copy_chat_selection(event)
+
+    def _entry_paste(self, _event=None):
+        entry = getattr(self, "_chat_entry_widget", self.chat_e)
+
+        # Сначала проверяем, не находится ли в буфере изображение или файл картинки.
+        try:
+            clipboard_data = ImageGrab.grabclipboard()
+        except Exception:
+            clipboard_data = None
+
+        if isinstance(clipboard_data, Image.Image):
+            try:
+                os.makedirs(self.chat_attachment_dir, exist_ok=True)
+                path = os.path.join(self.chat_attachment_dir, f"clipboard_{uuid.uuid4().hex}.png")
+                clipboard_data.save(path, format="PNG")
+                self._send_pasted_image(path)
+            except Exception as exc:
+                self.chat_local(f"Не удалось вставить изображение: {exc}")
+            return "break"
+
+        if isinstance(clipboard_data, (list, tuple)):
+            image_extensions = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif")
+            image_paths = [str(item) for item in clipboard_data
+                           if isinstance(item, (str, os.PathLike))
+                           and str(item).lower().endswith(image_extensions)
+                           and os.path.isfile(item)]
+            if image_paths:
+                self._send_pasted_image(image_paths[0])
+                return "break"
+
+        # Обычный текст вставляем напрямую в настоящий Tk Entry.
+        # event_generate("<<Paste>>") здесь ненадёжен: у CTkEntry собственные
+        # bindtags, из-за которых виртуальное событие иногда не доходит до
+        # стандартного обработчика Tk.
+        try:
+            value = self.clipboard_get()
+        except (tk.TclError, TypeError):
+            value = None
+        if value is not None:
+            try:
+                if entry.selection_present():
+                    entry.delete("sel.first", "sel.last")
+                entry.insert("insert", value)
+            except tk.TclError:
+                pass
+        return "break"
+
+    def _send_pasted_image(self, path):
+        if not self.engine.connected:
+            self.chat_local("Сначала подключитесь к серверу")
+            return
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            self.chat_local("Не удалось прочитать изображение из буфера обмена")
+            return
+        if size > FILE_MAX_BYTES:
+            self.chat_local(f"Изображение слишком большое. Максимум {FILE_MAX_BYTES // (1024 * 1024)} МБ")
+            return
+        self.chat_local("Отправляю изображение: " + os.path.basename(path))
+        threading.Thread(target=self._upload_attachment_worker, args=(path,), daemon=True).start()
+
+    def _entry_copy(self, _event=None):
+        entry = getattr(self, "_chat_entry_widget", self.chat_e)
+        try:
+            if entry.selection_present():
+                value = entry.selection_get()
+                self.clipboard_clear()
+                self.clipboard_append(value)
+                self.update()
+        except tk.TclError:
+            pass
+        return "break"
+
+    def _entry_cut(self, _event=None):
+        entry = getattr(self, "_chat_entry_widget", self.chat_e)
+        try:
+            if entry.selection_present():
+                value = entry.selection_get()
+                self.clipboard_clear()
+                self.clipboard_append(value)
+                self.update()
+                entry.delete("sel.first", "sel.last")
+        except tk.TclError:
+            pass
+        return "break"
+
+    def _entry_select_all(self, _event=None):
+        entry = getattr(self, "_chat_entry_widget", self.chat_e)
+        entry.selection_range(0, "end")
+        entry.icursor("end")
+        return "break"
+
+    def toggle_sound_panel(self):
+        if self.sound_panel_visible:
+            self.sound_panel.pack_forget()
+            self.sound_panel_visible = False
+            self.sound_toggle_btn.configure(text="♫ Звуки ▸")
+        else:
+            self.sound_panel.pack(fill="x", padx=2, pady=(0, 5), before=self.reactions if self.emoji_panel_visible else self.chat_canvas.master)
+            self.sound_panel_visible = True
+            self.sound_toggle_btn.configure(text="♫ Звуки ▾")
+
+    def toggle_emoji_panel(self):
+        if self.emoji_panel_visible:
+            self.reactions.pack_forget()
+            self.emoji_panel_visible = False
+            self.emoji_toggle_btn.configure(text="☺ Смайлы ▸")
+        else:
+            self.reactions.pack(fill="x", padx=2, pady=(0, 2), before=self.chat_canvas.master)
+            self.emoji_panel_visible = True
+            self.emoji_toggle_btn.configure(text="☺ Смайлы ▾")
+
+    def open_attach_menu(self):
+        menu = tk.Menu(self, tearoff=0)
+        menu.add_command(label="Фото / видео", command=lambda: self.choose_attachment("media"))
+        menu.add_command(label="Отправить файл", command=lambda: self.choose_attachment("all"))
+        try:
+            x = self.chat_plus_btn.winfo_rootx()
+            y = self.chat_plus_btn.winfo_rooty() + self.chat_plus_btn.winfo_height()
+            menu.tk_popup(x, y)
+        finally:
+            menu.grab_release()
+
+    def choose_attachment(self, mode="all"):
+        from tkinter import filedialog
+        if mode == "media":
+            kinds = [("Фото и видео", "*.png *.jpg *.jpeg *.webp *.bmp *.gif *.mp4 *.mov *.mkv *.avi *.webm"),
+                     ("Все файлы", "*.*")]
+        else:
+            kinds = [("Все файлы", "*.*")]
+        path = filedialog.askopenfilename(title="Выберите вложение", filetypes=kinds)
+        if not path:
+            return
+        if not self.engine.connected:
+            self.chat_local("Сначала подключитесь к серверу")
+            return
+        size = os.path.getsize(path)
+        if size > FILE_MAX_BYTES:
+            self.chat_local(f"Файл слишком большой. Максимум {FILE_MAX_BYTES // (1024 * 1024)} МБ")
+            return
+        self.chat_local("Отправляю файл: " + os.path.basename(path))
+        threading.Thread(target=self._upload_attachment_worker, args=(path,), daemon=True).start()
+
+    def _upload_attachment_worker(self, path):
+        ok, message = self.engine.upload_attachment(path)
+        self.after(0, lambda: self.chat_local(message))
+
+    def download_attachment(self, meta):
+        from tkinter import filedialog
+        name = os.path.basename(str(meta.get("name", "file")))
+        path = filedialog.asksaveasfilename(title="Сохранить вложение", initialfile=name)
+        if not path:
+            return
+        self.chat_local("Скачиваю: " + name)
+        threading.Thread(target=self._download_attachment_worker, args=(meta, path), daemon=True).start()
+
+    def _download_attachment_worker(self, meta, path):
+        ok, message = self.engine.download_attachment(meta, path)
+        self.after(0, lambda: self.chat_local(message))
+
+    def _chat_text_items(self):
+        return sorted(
+            (item for item in self.chat_canvas.find_all()
+             if self.chat_canvas.type(item) == "text"),
+            key=lambda item: (self.chat_canvas.coords(item)[1], self.chat_canvas.coords(item)[0])
+        )
+
+    def _chat_item_at(self, x, y):
+        items = self._chat_text_items()
+        if not items:
+            return None, 0
+        best = min(items, key=lambda item: abs(self.chat_canvas.coords(item)[1] - y))
+        try:
+            index = self.chat_canvas.index(best, f"@{x},{y}")
+        except tk.TclError:
+            index = 0
+        text = self.chat_canvas.itemcget(best, "text")
+        return best, max(0, min(len(text), index))
+
+    def _clear_chat_selection_marks(self):
+        for item in getattr(self, "_chat_selection_marks", []):
+            self.chat_canvas.delete(item)
+        self._chat_selection_marks = []
+
+    def _update_chat_selection_marks(self):
+        self._clear_chat_selection_marks()
+        if not self._chat_select:
+            return
+        items = self._chat_text_items()
+        first, first_pos, last, last_pos = self._chat_select
+        try:
+            a, b = items.index(first), items.index(last)
+        except ValueError:
+            return
+        if a > b:
+            a, b = b, a
+        for item in items[a:b + 1]:
+            box = self.chat_canvas.bbox(item)
+            if not box:
+                continue
+            mark = self.chat_canvas.create_rectangle(
+                box[0] - 2, box[1] - 1, box[2] + 2, box[3] + 1,
+                fill="#33445F", outline=""
+            )
+            self.chat_canvas.tag_lower(mark, item)
+            self._chat_selection_marks.append(mark)
+
+    def _chat_select_start(self, event):
+        canvas = self.chat_canvas
+        canvas.focus_set()
+        cx, cy = canvas.canvasx(event.x), canvas.canvasy(event.y)
+        item, index = self._chat_item_at(cx, cy)
+        self._clear_chat_selection_marks()
+        canvas.select_clear()
+        if item is None:
+            self._chat_select = None
+            return
+        try:
+            canvas.select_from(item, index)
+            self._chat_select = (item, index, item, index)
+        except tk.TclError:
+            self._chat_select = None
+
+    def _chat_select_drag(self, event):
+        if not self._chat_select:
+            return
+        first, first_pos, _last, _last_pos = self._chat_select
+        cx = self.chat_canvas.canvasx(event.x)
+        cy = self.chat_canvas.canvasy(event.y)
+        last, last_pos = self._chat_item_at(cx, cy)
+        if last is None:
+            return
+        self._chat_select = (first, first_pos, last, last_pos)
+        if first == last:
+            try:
+                self.chat_canvas.select_clear()
+                self.chat_canvas.select_from(first, first_pos)
+                self.chat_canvas.select_to(first, last_pos)
+            except tk.TclError:
+                pass
+        self._update_chat_selection_marks()
+
+    def _select_all_chat_text(self, _event=None):
+        items = self._chat_text_items()
+        self._clear_chat_selection_marks()
+        self.chat_canvas.select_clear()
+        if items:
+            first, last = items[0], items[-1]
+            last_text = self.chat_canvas.itemcget(last, "text")
+            self._chat_select = (first, 0, last, len(last_text))
+            self._update_chat_selection_marks()
+        else:
+            self._chat_select = None
+        return "break"
+
+    def _copy_chat_selection(self, _event=None):
+        if not self._chat_select:
+            return "break"
+        first, first_pos, last, last_pos = self._chat_select
+        items = self._chat_text_items()
+        try:
+            a, b = items.index(first), items.index(last)
+        except ValueError:
+            return "break"
+        if a > b:
+            a, b = b, a
+            first_pos, last_pos = last_pos, first_pos
+        chunks = []
+        for i in range(a, b + 1):
+            item = items[i]
+            value = self.chat_canvas.itemcget(item, "text")
+            if i == a and i == b:
+                lo, hi = sorted((first_pos, last_pos))
+                chunks.append(value[lo:hi])
+            elif i == a:
+                chunks.append(value[first_pos:])
+            elif i == b:
+                chunks.append(value[:last_pos])
+            else:
+                chunks.append(value)
+        try:
+            self.clipboard_clear()
+            self.clipboard_append("\n".join(chunks))
+            self.update_idletasks()
+        except tk.TclError:
+            pass
+        return "break"
 
     def add_sound_file(self):
         from tkinter import filedialog
@@ -2207,15 +2590,9 @@ class App(ctk.CTk):
                       hover_color=FIELD_HOVER, font=self.f_small, text_color=TEXT,
                       command=lambda: open_folder(DATA_DIR)).pack(fill="x", padx=14, pady=(6, 14))
 
-        c = self.card("Обновления")
-        self.ver_lbl = self.hint(c, f"Версия программы: {APP_VERSION}")
+        c = self.card("Версия")
+        self.ver_lbl = self.hint(c, f"Voice {APP_VERSION} · обновление запускается вручную отдельной программой")
         self.ver_lbl.bind("<Button-1>", lambda _e: self.unlock_click())
-        self.upd_status = self.hint(c, self.updater.status)
-        ctk.CTkButton(c, text="Проверить обновления", height=34, corner_radius=10,
-                      fg_color=FIELD, hover_color=FIELD_HOVER, font=self.f_text,
-                      text_color=TEXT, command=self.updater.check).pack(fill="x", padx=14, pady=(8, 14))
-        self.upd_banner = None
-        self._last_upd = None
 
     def build_admin(self, tab):
         a = self.cfg_admin
@@ -2361,7 +2738,10 @@ class App(ctk.CTk):
     # ---------------------------------------------------------------- события настроек
     def on_tab(self):
         if self.tabs.get() == "Чат" and not self.background():
-            self.unread = 0
+            if self._first_unread_id is not None:
+                self.after(80, self.jump_to_unread)
+            else:
+                self.unread = 0
 
     def on_profile(self, *_):
         p = PROFILES[self.profile_var.get()]
@@ -2616,6 +2996,13 @@ class App(ctk.CTk):
     # ---------------------------------------------------------------- чат
     def chat_clear(self):
         self.chat_canvas.delete("all")
+        self._chat_file_meta = {}
+        self._chat_select = None
+        self._clear_chat_selection_marks()
+        self._chat_image_photos.clear()
+        self._chat_image_paths.clear()
+        self._chat_rendered_messages.clear()
+        self._chat_image_loading.clear()
         self.chat_bg_items = []
         self._chat_y = 14
         self._draw_chat_background()
@@ -2623,26 +3010,335 @@ class App(ctk.CTk):
 
     def chat_add(self, m):
         canvas = self.chat_canvas
+        if m.get("id") is not None and int(m["id"]) in self._chat_hidden_ids:
+            return
+        self._chat_rendered_messages.append(dict(m))
         at_bottom = canvas.yview()[1] > 0.98
         stamp = fmt_clock(m["t"]) + "  "
+        if self._first_unread_id is not None and m.get("id") == self._first_unread_id:
+            marker = canvas.create_text(14, self._chat_y, text="────────  НОВЫЕ СООБЩЕНИЯ  ────────",
+                                        anchor="nw", fill=YELLOW, font=("Segoe UI", 10, "bold"))
+            marker_box = canvas.bbox(marker)
+            self._chat_y = (marker_box[3] if marker_box else self._chat_y + 20) + 10
+            self._chat_unread_marker = marker
+        tags = ()
         if m["kind"] == KIND_SYSTEM:
             message = stamp + m["text"]
             color = MUTED
         elif m["kind"] == KIND_ANNOUNCE:
             message = stamp + "Объявление: " + m["text"]
             color = YELLOW
+        elif m["kind"] == KIND_DELETED:
+            message = stamp + m.get("name", "") + ": Сообщение удалено"
+            color = MUTED
+        elif m["kind"] == KIND_FILE:
+            try:
+                meta = json.loads(m["text"])
+                file_id = str(meta["id"])
+                meta["_message_id"] = m.get("id")
+                meta["_mine"] = bool(m.get("mine"))
+                self._chat_file_meta[file_id] = meta
+                size = int(meta.get("size", 0))
+                if size >= 1024 * 1024:
+                    size_text = f"{size / (1024 * 1024):.1f} МБ"
+                else:
+                    size_text = f"{max(1, size // 1024)} КБ"
+                mime = str(meta.get("mime", ""))
+                is_image = mime.startswith("image/")
+                icon = "🖼" if is_image else ("🎬" if mime.startswith("video/") else "📎")
+                message = f"{stamp}{m['name']}: {icon} {meta.get('name', 'Файл')} · {size_text}"
+                if is_image:
+                    message += " · загружаю изображение…"
+                else:
+                    message += " · нажмите, чтобы сохранить"
+                color = ACCENT
+                tags = (f"attachment_{file_id}",)
+            except Exception:
+                message = stamp + "Вложение (не удалось прочитать описание)"
+                color = YELLOW
         else:
             message = stamp + m["name"] + ": " + m["text"]
             color = ACCENT if m.get("mine") else AVATARS[m["sid"] % len(AVATARS)]
         width = max(260, canvas.winfo_width() - 30)
+        message_tags = tuple(tags) + ((f"message_{m['id']}",) if m.get("id") is not None else ())
         item = canvas.create_text(14, self._chat_y, text=message, anchor="nw",
-                                  width=width, fill=color, font=("Segoe UI", 11))
+                                  width=width, fill=color, font=("Segoe UI", 11), tags=message_tags)
+        if m.get("id") is not None:
+            canvas.tag_bind(f"message_{m['id']}", "<Button-3>",
+                            lambda event, msg=dict(m): self._chat_message_menu(event, msg))
+        if m["kind"] == KIND_FILE and tags:
+            file_id = tags[0].replace("attachment_", "")
+            canvas.tag_bind(tags[0], "<Button-1>",
+                            lambda _e, fid=file_id: self.download_attachment(self._chat_file_meta.get(fid, {})))
+            canvas.tag_bind(tags[0], "<Enter>", lambda _e: canvas.configure(cursor="hand2"))
+            canvas.tag_bind(tags[0], "<Leave>", lambda _e: canvas.configure(cursor=""))
         canvas.update_idletasks()
         bounds = canvas.bbox(item)
-        self._chat_y = (bounds[3] if bounds else self._chat_y + 24) + 12
+        bottom = bounds[3] if bounds else self._chat_y + 24
+        if m["kind"] == KIND_FILE and tags:
+            file_id = tags[0].replace("attachment_", "")
+            meta = self._chat_file_meta.get(file_id, {})
+            if str(meta.get("mime", "")).startswith("image/"):
+                cached = self._chat_image_paths.get(file_id)
+                if cached and os.path.isfile(cached):
+                    bottom = self._draw_chat_image(file_id, cached, bottom + 6)
+                else:
+                    self._queue_chat_image_download(file_id, meta)
+                    # Если файл уже был в кеше с прошлого запуска, сразу
+                    # вставляем миниатюру в правильное место под сообщением.
+                    cached = self._chat_image_paths.get(file_id)
+                    if cached and os.path.isfile(cached):
+                        bottom = self._draw_chat_image(file_id, cached, bottom + 6)
+        self._chat_y = bottom + 12
         canvas.configure(scrollregion=(0, 0, max(width + 28, canvas.winfo_width()), self._chat_y))
         if at_bottom:
             canvas.yview_moveto(1.0)
+
+    def _queue_chat_image_download(self, file_id, meta):
+        if file_id in self._chat_image_loading:
+            return
+        self._chat_image_loading.add(file_id)
+        name = os.path.basename(str(meta.get("name", "image")))
+        ext = os.path.splitext(name)[1] or ".img"
+        destination = os.path.join(self.chat_attachment_dir, file_id + ext)
+        if os.path.isfile(destination):
+            self._chat_image_loading.discard(file_id)
+            self._chat_image_paths[file_id] = destination
+            return
+        def worker():
+            ok, _message = self.engine.download_attachment(meta, destination)
+            def finish():
+                self._chat_image_loading.discard(file_id)
+                if ok and os.path.isfile(destination):
+                    self._chat_image_paths[file_id] = destination
+                    self._rebuild_chat_view()
+                else:
+                    self.chat_local("Не удалось загрузить предпросмотр изображения")
+            try:
+                self.after(0, finish)
+            except tk.TclError:
+                pass
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _draw_chat_image(self, file_id, path, y):
+        try:
+            with Image.open(path) as source:
+                image = source.convert("RGB")
+                image.thumbnail((360, 240), Image.Resampling.LANCZOS)
+            photo = ImageTk.PhotoImage(image)
+            x = 18
+            item = self.chat_canvas.create_image(x, y, image=photo, anchor="nw",
+                                                 tags=(f"chat_image_{file_id}",))
+            self._chat_image_photos[file_id] = photo
+            self._chat_image_paths[file_id] = path
+            self.chat_canvas.tag_bind(f"chat_image_{file_id}", "<Button-1>",
+                lambda _e, fid=file_id: self._open_chat_image(fid))
+            self.chat_canvas.tag_bind(f"chat_image_{file_id}", "<Button-3>",
+                lambda e, fid=file_id: self._chat_image_menu(e, fid))
+            self.chat_canvas.tag_bind(f"chat_image_{file_id}", "<Enter>",
+                lambda _e: self.chat_canvas.configure(cursor="hand2"))
+            self.chat_canvas.tag_bind(f"chat_image_{file_id}", "<Leave>",
+                lambda _e: self.chat_canvas.configure(cursor=""))
+            box = self.chat_canvas.bbox(item)
+            return box[3] if box else y + 180
+        except Exception as ex:
+            log_note(f"Не удалось показать изображение в чате: {ex}")
+            return y
+
+    def _rebuild_chat_view(self):
+        # Запоминаем конкретное сообщение у верхнего края окна, а не долю
+        # прокрутки. Доля меняется при удалении сообщения/изображения и
+        # поэтому визуально сдвигала чат даже при сохранении old_fraction.
+        canvas = self.chat_canvas
+        messages = list(self._chat_rendered_messages)
+        old_view = canvas.yview()
+        at_bottom = bool(old_view and old_view[1] >= 0.985)
+        top_y = canvas.canvasy(0)
+        anchor_id = None
+        anchor_offset = 0
+        anchor_candidates = []
+        for message in messages:
+            mid = message.get("id")
+            if mid is None:
+                continue
+            box = canvas.bbox(f"message_{mid}")
+            if box and box[3] >= top_y:
+                anchor_candidates.append((int(mid), top_y - box[1]))
+        if anchor_candidates:
+            anchor_id, anchor_offset = anchor_candidates[0]
+
+        cached_paths = dict(self._chat_image_paths)
+        self.chat_clear()
+        self._chat_image_paths.update(cached_paths)
+        for message in messages:
+            self.chat_add(message)
+        canvas.update_idletasks()
+        if at_bottom:
+            canvas.yview_moveto(1.0)
+            return
+
+        # Если якорное сообщение удалили, берём следующее сохранившееся,
+        # затем предыдущее. Так удаление не заставляет экран прыгать.
+        offsets = {mid: offset for mid, offset in anchor_candidates}
+        ordered_ids = [mid for mid, _offset in anchor_candidates]
+        if anchor_id is not None:
+            start = ordered_ids.index(anchor_id)
+            ordered_ids = ordered_ids[start:] + list(reversed(ordered_ids[:start]))
+        target_box = None
+        target_offset = 0
+        for mid in ordered_ids:
+            target_box = canvas.bbox(f"message_{mid}")
+            if target_box:
+                target_offset = offsets.get(mid, 0)
+                break
+        if target_box:
+            region = canvas.cget("scrollregion").split()
+            total_height = float(region[3]) if len(region) == 4 else float(self._chat_y)
+            # yview_moveto принимает долю прокручиваемой области, то есть
+            # высоту содержимого минус высоту видимой части Canvas.
+            viewport_height = max(1, canvas.winfo_height())
+            scrollable_height = max(1.0, total_height - viewport_height)
+            desired_top = max(0.0, target_box[1] + target_offset)
+            canvas.yview_moveto(min(1.0, desired_top / scrollable_height))
+        else:
+            canvas.yview_moveto(0.0)
+
+    def _open_chat_image(self, file_id):
+        path = self._chat_image_paths.get(file_id)
+        if not path or not os.path.isfile(path):
+            return
+        win = ctk.CTkToplevel(self)
+        win.title("Просмотр изображения")
+        win.geometry("820x640")
+        win.transient(self)
+        try:
+            with Image.open(path) as source:
+                image = source.convert("RGB")
+                image.thumbnail((780, 530), Image.Resampling.LANCZOS)
+            photo = ImageTk.PhotoImage(image)
+            label = ctk.CTkLabel(win, text="", image=photo)
+            label.image = photo
+            label.pack(fill="both", expand=True, padx=12, pady=12)
+            ctk.CTkButton(win, text="Сохранить изображение…", command=lambda: self._save_chat_image(file_id)).pack(pady=(0, 12))
+        except Exception as ex:
+            win.destroy()
+            self.chat_local(f"Не удалось открыть изображение: {ex}")
+
+    def _chat_image_menu(self, event, file_id):
+        menu = tk.Menu(self, tearoff=0)
+        menu.add_command(label="Открыть", command=lambda: self._open_chat_image(file_id))
+        menu.add_command(label="Сохранить как…", command=lambda: self._save_chat_image(file_id))
+        meta = self._chat_file_meta.get(file_id, {})
+        message_id = meta.get("_message_id")
+        if message_id is not None:
+            message = next((m for m in self._chat_rendered_messages
+                            if int(m.get("id", -1)) == int(message_id)), None)
+            if message is not None:
+                menu.add_command(label="Копировать", command=lambda msg=dict(message): self._copy_chat_message(msg))
+            menu.add_separator()
+            menu.add_command(label="Удалить у себя", command=lambda: self._hide_chat_message(message_id))
+            if meta.get("_mine"):
+                menu.add_command(label="Удалить у всех", command=lambda: self._delete_chat_for_all(message_id))
+        menu.tk_popup(event.x_root, event.y_root)
+        menu.grab_release()
+
+    def _save_chat_image(self, file_id):
+        from tkinter import filedialog
+        path = self._chat_image_paths.get(file_id)
+        if not path or not os.path.isfile(path):
+            return
+        meta = self._chat_file_meta.get(file_id, {})
+        name = os.path.basename(str(meta.get("name", "image")))
+        destination = filedialog.asksaveasfilename(title="Сохранить изображение", initialfile=name)
+        if destination:
+            try:
+                shutil.copy2(path, destination)
+                self.chat_local("Изображение сохранено: " + destination)
+            except OSError as ex:
+                self.chat_local(f"Не удалось сохранить изображение: {ex}")
+
+    def _copy_chat_message(self, message):
+        """Копирует содержимое сообщения в системный буфер обмена."""
+        try:
+            kind = message.get("kind")
+            if kind == KIND_FILE:
+                meta = json.loads(message.get("text", "{}"))
+                value = str(meta.get("name", "Вложение"))
+            elif kind == KIND_DELETED:
+                value = "Сообщение удалено"
+            else:
+                value = str(message.get("text", ""))
+            if not value:
+                return
+            self.clipboard_clear()
+            self.clipboard_append(value)
+            self.update()
+            self.chat_local("Текст сообщения скопирован")
+        except Exception as ex:
+            self.chat_local("Не удалось скопировать сообщение: " + str(ex))
+
+    def _chat_message_menu(self, event, message):
+        mid = message.get("id")
+        if mid is None:
+            return
+        menu = tk.Menu(self, tearoff=0)
+        menu.add_command(label="Копировать", command=lambda msg=dict(message): self._copy_chat_message(msg))
+        menu.add_separator()
+        menu.add_command(label="Удалить у себя", command=lambda: self._hide_chat_message(mid))
+        if message.get("mine") and message.get("kind") in (KIND_USER, KIND_FILE):
+            menu.add_command(label="Удалить у всех", command=lambda: self._delete_chat_for_all(mid))
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+
+    def _save_hidden_chat_ids(self):
+        try:
+            os.makedirs(DATA_DIR, exist_ok=True)
+            tmp = self._chat_hidden_file + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(sorted(self._chat_hidden_ids), f)
+            os.replace(tmp, self._chat_hidden_file)
+        except OSError as ex:
+            log_note("Не удалось сохранить скрытые сообщения: " + str(ex))
+
+    def _hide_chat_message(self, message_id):
+        self._chat_hidden_ids.add(int(message_id))
+        self._save_hidden_chat_ids()
+        self._chat_rendered_messages = [m for m in self._chat_rendered_messages
+                                         if int(m.get("id", -1)) != int(message_id)]
+        self._rebuild_chat_view()
+
+    def _delete_chat_for_all(self, message_id):
+        if not self.engine.delete_chat_message(message_id):
+            self.chat_local("Не удалось отправить запрос на удаление. Проверьте подключение.")
+
+    def _apply_chat_deleted(self, message_id):
+        for message in self._chat_rendered_messages:
+            if int(message.get("id", -1)) == int(message_id):
+                message["kind"] = KIND_DELETED
+                message["text"] = "Сообщение удалено"
+                message["mine"] = False
+                break
+        self._rebuild_chat_view()
+
+    def chat_scroll_bottom(self):
+        self.chat_canvas.update_idletasks()
+        self.chat_canvas.yview_moveto(1.0)
+
+    def jump_to_unread(self):
+        if self._first_unread_id is None:
+            self.chat_scroll_bottom()
+            return
+        tag = f"message_{self._first_unread_id}"
+        boxes = self.chat_canvas.bbox(tag)
+        if boxes:
+            self.chat_canvas.yview_moveto(max(0.0, boxes[1] / max(1, self._chat_y)))
+        else:
+            self.chat_scroll_bottom()
+        self.unread = 0
+        self._first_unread_id = None
+        self.chat_unread_jump_btn.configure(text="Новые сообщения")
 
     def chat_local(self, text):
         self.chat_add(dict(t=time.time(), kind=KIND_SYSTEM, text=text, sid=0, name=""))
@@ -2700,6 +3396,16 @@ class App(ctk.CTk):
             self.notify("Участник вышел", ev[1], GRAY, "Канал")
         elif kind == "chat":
             m = ev[1]
+            chat_visible = self.tabs.get() == "Чат" and not self.background()
+            try:
+                chat_at_bottom = self.chat_canvas.yview()[1] >= 0.985
+            except Exception:
+                chat_at_bottom = True
+            is_away = not chat_visible or not chat_at_bottom
+            if is_away and not m["replay"] and not m["mine"] and m["kind"] not in (KIND_SYSTEM, KIND_DELETED):
+                if self._first_unread_id is None:
+                    self._first_unread_id = m.get("id")
+                self.unread += 1
             self.chat_add(m)
             if m["replay"] or m["mine"] or m["kind"] == KIND_SYSTEM:
                 return
@@ -2708,8 +3414,8 @@ class App(ctk.CTk):
                 self.notify("Объявление", m["text"], YELLOW, "Чат")
             else:
                 self.notify(m["name"], m["text"], ACCENT, "Чат")
-            if not (self.tabs.get() == "Чат" and not self.background()):
-                self.unread += 1
+        elif kind == "chat_deleted":
+            self._apply_chat_deleted(ev[1])
         elif kind == "chat_failed":
             self.chat_local(f"Сообщение не доставлено: {ev[1]}")
         elif kind == "avatar":
@@ -2896,7 +3602,7 @@ class App(ctk.CTk):
         snap = srv.snapshot() if running else []
         if running:
             self.srv_status.configure(
-                text=f"● Работает · порт {srv.port} · участников: {len(snap)} · {fmt_dur(now - srv.started)}",
+                text=f"● Работает · UDP/TCP {srv.port} · участников: {len(snap)} · {fmt_dur(now - srv.started)}",
                 text_color=GREEN)
             self.srv_btn.configure(text="Остановить сервер", fg_color=FIELD, hover_color=FIELD_HOVER)
         else:
@@ -2937,22 +3643,57 @@ class App(ctk.CTk):
     # ---------------------------------------------------------------- список участников
     def choose_avatar(self, sid=None):
         from tkinter import filedialog
-        path = filedialog.askopenfilename(title="Выберите аватар", filetypes=[("Изображения", "*.png *.jpg *.jpeg *.webp *.bmp"), ("Все файлы", "*.*")])
+        path = filedialog.askopenfilename(
+            title="Выберите аватар",
+            filetypes=[("Изображения", "*.png *.jpg *.jpeg *.webp *.bmp"), ("Все файлы", "*.*")])
         if not path:
             return
-        if sid is None:
-            ok, message = self.engine.set_avatar(path)
-        else:
-            try:
-                with Image.open(path) as im:
-                    im = ImageOps.fit(im.convert("RGB"), (64, 64))
-                    buf = io.BytesIO()
-                    im.save(buf, format="JPEG", quality=72, optimize=True)
-                    ok = self.server.set_avatar(sid, buf.getvalue())
-                    message = "Аватар участника изменён" if ok else "Не удалось установить аватар"
-            except Exception as ex:
-                ok, message = False, str(ex)
-        self.chat_local(message)
+        try:
+            with Image.open(path) as im:
+                preview = ImageOps.fit(im.convert("RGBA"), (128, 128))
+            mask = Image.new("L", (128, 128), 0)
+            from PIL import ImageDraw
+            ImageDraw.Draw(mask).ellipse((1, 1, 127, 127), fill=255)
+            preview.putalpha(mask)
+            photo = ImageTk.PhotoImage(preview)
+        except Exception as ex:
+            self.chat_local(f"Не удалось открыть изображение: {ex}")
+            return
+
+        win = ctk.CTkToplevel(self)
+        win.title("Предпросмотр аватара")
+        win.geometry("270x250")
+        win.resizable(False, False)
+        win.transient(self)
+        win.grab_set()
+        ctk.CTkLabel(win, text="Так будет выглядеть ваш аватар",
+                     font=self.f_head, text_color=TEXT).pack(pady=(18, 8))
+        preview_label = ctk.CTkLabel(win, text="", image=photo)
+        preview_label.image = photo
+        preview_label.pack(pady=4)
+
+        def apply_avatar():
+            if sid is None:
+                ok, message = self.engine.set_avatar(path)
+            else:
+                try:
+                    with Image.open(path) as im:
+                        im = ImageOps.fit(im.convert("RGB"), (64, 64))
+                        buf = io.BytesIO()
+                        im.save(buf, format="JPEG", quality=72, optimize=True)
+                        ok = self.server.set_avatar(sid, buf.getvalue())
+                        message = "Аватар участника изменён" if ok else "Не удалось установить аватар"
+                except Exception as ex:
+                    ok, message = False, str(ex)
+            self.chat_local(message)
+            win.destroy()
+
+        buttons = ctk.CTkFrame(win, fg_color="transparent")
+        buttons.pack(fill="x", padx=16, pady=(8, 14))
+        ctk.CTkButton(buttons, text="Отмена", fg_color=FIELD, hover_color=FIELD_HOVER,
+                      command=win.destroy).pack(side="left", expand=True, fill="x", padx=(0, 5))
+        ctk.CTkButton(buttons, text="Установить", fg_color=ACCENT, hover_color=ACCENT_HOVER,
+                      command=apply_avatar).pack(side="left", expand=True, fill="x", padx=(5, 0))
 
     def refresh_avatar(self, sid):
         row = self.rows.get(sid)
@@ -2960,7 +3701,12 @@ class App(ctk.CTk):
         if not row or not raw:
             return
         try:
-            im = Image.open(io.BytesIO(raw)).convert("RGB").resize((40, 40))
+            im = Image.open(io.BytesIO(raw)).convert("RGBA")
+            im = ImageOps.fit(im, (40, 40))
+            mask = Image.new("L", (40, 40), 0)
+            from PIL import ImageDraw
+            ImageDraw.Draw(mask).ellipse((0, 0, 40, 40), fill=255)
+            im.putalpha(mask)
             photo = ImageTk.PhotoImage(im)
             row["av"].delete("avatar")
             row["av"].create_image(27, 27, image=photo, tags="avatar")
@@ -3073,31 +3819,13 @@ class App(ctk.CTk):
                 import traceback
                 log_error(traceback.format_exc())
 
-        st = self.updater.status
-        if st != self._last_upd:
-            self._last_upd = st
-            self.upd_status.configure(text=st)
-        if self.updater.pending and self.upd_banner is None:
-            message = (
-                f"Обновление {self.updater.pending} загружено. Программа перезапустится автоматически."
-                if self.updater.pending_exe else
-                f"Обновление {self.updater.pending} готово — перезапустите программу"
-            )
-            self.upd_banner = ctk.CTkLabel(
-                self, text=message, font=self.f_small, text_color=ACCENT)
-            self.upd_banner.pack(side="bottom", anchor="w", padx=22, before=self.tabs)
-
-        # После загрузки нового Voice.exe закрываем приложение штатно.
-        # Фоновый BAT дождётся завершения процесса, заменит EXE и запустит его снова.
-        if self.updater.pending_exe and not getattr(self, "_update_shutdown_started", False):
-            self._update_shutdown_started = True
-            self.after(1200, self.close)
-
         # непрочитанные сообщения чата
         if self.unread and self.tabs.get() == "Чат" and not self.background():
             self.unread = 0
         if self.unread:
             self.unread_btn.configure(text=f"Чат: {self.unread}")
+            if hasattr(self, "chat_unread_jump_btn"):
+                self.chat_unread_jump_btn.configure(text=f"Новые: {self.unread}")
             if not self.unread_btn.winfo_ismapped():
                 self.unread_btn.pack(side="right", padx=(0, 8), after=self.pill)
         elif self.unread_btn.winfo_ismapped():

@@ -15,7 +15,8 @@ if errorlevel 1 goto error
 
 echo.
 echo Done. Single program: dist\Voice.exe
-echo Upload dist\Voice.exe to GitHub Releases. Do not send a ZIP to your friend.
+echo SHA-256 sidecar: dist\Voice.exe.sha256
+echo Publish the release with Publish_Voice_Update.bat.
 pause
 exit /b 0
 :error

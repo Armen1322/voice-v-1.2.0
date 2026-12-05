@@ -1,0 +1,7 @@
+# Keep updater source hashes stable across Windows and Linux checkouts
+*.py text eol=lf
+*.json text eol=lf
+*.txt text eol=lf
+*.yml text eol=lf
+*.md text eol=lf
+*.bat text eol=crlf
