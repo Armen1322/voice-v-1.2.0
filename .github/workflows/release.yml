@@ -36,7 +36,7 @@ jobs:
           python -c "from pathlib import Path; Path('build_version.txt').write_text('$version' + '\n', encoding='utf-8')"
           python -m PyInstaller --noconfirm --clean --onefile --windowed --name Voice --icon=voice.ico --add-data "voicechat.py;." --add-data "chat_background.jpg;." --add-data "voice.ico;." --add-data "build_version.txt;." --collect-all customtkinter --collect-all pyogg --collect-all pyrnnoise --collect-all imageio_ffmpeg --collect-all _sounddevice_data --collect-all PIL --hidden-import=wave launcher.py
           python make_release.py
-          Compress-Archive -Path Update_Voice.bat,Update_Voice.ps1,ДЛЯ_ДРУЗЕЙ.txt -DestinationPath dist/Voice_Updater.zip -Force
+          Compress-Archive -Path Update_Voice.bat,Update_Voice.ps1 -DestinationPath dist/Voice_Updater.zip -Force
 
       - name: Publish GitHub Release
         env:
