@@ -36,7 +36,7 @@ import tkinter as tk
 from PIL import Image, ImageEnhance, ImageOps, ImageTk, ImageGrab
 
 # Версия программы. Увеличивайте её при каждом обновлении (1.1.0 -> 1.1.1 -> 1.2.0).
-APP_VERSION = "1.5.8"
+APP_VERSION = "1.5.9"
 # Автообновления внутри Voice отключены. Выпуск и установка обновлений — отдельными скриптами.
 GITHUB_REPO = "Armen1322/voice-v-1.2.0"  # только URL фонового изображения; автообновлений нет
 
@@ -1803,6 +1803,83 @@ class Toast(ctk.CTkToplevel):
                 pass
 
 
+
+
+class ReleaseUpdater:
+    """Скачивает исходник новой версии из последнего GitHub Release в фоне.
+    Launcher применит его при следующем запуске, если включена автоустановка."""
+    REPO = "Armen1322/voice-v-1.2.0"
+
+    def __init__(self, app):
+        self.app = app
+
+    @staticmethod
+    def _version(value):
+        try:
+            return tuple(int(x) for x in str(value).split("."))
+        except ValueError:
+            return ()
+
+    @staticmethod
+    def _download(url, limit):
+        req = urllib.request.Request(url, headers={
+            "User-Agent": "Voice-Updater",
+            "Accept": "application/vnd.github+json"
+        })
+        with urllib.request.urlopen(req, timeout=20) as response:
+            data = response.read(limit + 1)
+        if len(data) > limit:
+            raise ValueError("Файл обновления слишком большой")
+        return data
+
+    def start(self):
+        threading.Thread(target=self._run, daemon=True, name="VoiceUpdater").start()
+
+    def _set_status(self, text):
+        try:
+            self.app.after(0, lambda: self.app.ver_lbl.configure(
+                text=f"Voice {APP_VERSION} · {text}"))
+        except Exception:
+            pass
+
+    def _run(self):
+        try:
+            self._set_status("проверяю обновления…")
+            api = f"https://api.github.com/repos/{self.REPO}/releases/latest"
+            release = json.loads(self._download(api, 2_000_000).decode("utf-8"))
+            assets = {a.get("name"): a.get("browser_download_url")
+                      for a in release.get("assets", [])}
+            if not assets.get("version.json") or not assets.get("voicechat.py"):
+                raise ValueError("В релизе нет файлов встроенного обновления")
+            info = json.loads(self._download(assets["version.json"], 100_000).decode("utf-8"))
+            remote = str(info.get("version", ""))
+            if self._version(remote) <= self._version(APP_VERSION):
+                self._set_status("установлена последняя версия")
+                return
+            source = self._download(assets["voicechat.py"], 2_000_000)
+            digest = hashlib.sha256(source).hexdigest()
+            if digest != str(info.get("sha256", "")).lower():
+                raise ValueError("контрольная сумма обновления не совпала")
+            code = source.decode("utf-8").replace("\r\n", "\n")
+            match = re.search(r'^APP_VERSION\s*=\s*"([^"]+)"', code, re.M)
+            if not match or match.group(1) != remote:
+                raise ValueError("номер версии в файле не совпадает")
+            compile(code, "voicechat.py", "exec")
+            os.makedirs(UPDATE_DIR, exist_ok=True)
+            tmp = os.path.join(UPDATE_DIR, "voicechat.py.pending.tmp")
+            pending = os.path.join(UPDATE_DIR, "voicechat.py.pending")
+            with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+                f.write(code)
+            os.replace(tmp, pending)
+            enabled = bool(self.app.update_sw.get())
+            state = ("готово к установке при следующем запуске" if enabled
+                     else "скачано; включите автоустановку для применения")
+            self._set_status(f"доступна версия {remote} · {state}")
+        except Exception as ex:
+            log_note("Проверка обновлений: " + str(ex))
+            self._set_status("не удалось проверить обновления")
+
+
 class App(ctk.CTk):
     def __init__(self):
         super().__init__()
@@ -1916,6 +1993,7 @@ class App(ctk.CTk):
         if cfg.get("vpn", True) and self.vpn_path:  # Radmin запускаем в фоне, окно не ждёт
             threading.Thread(target=lambda: setattr(self, "vpn_result", launch_program(self.vpn_path)),
                              daemon=True).start()
+        self.after(2200, lambda: ReleaseUpdater(self).start())
         if cfg.get("auto_connect"):
             self.after(1500, self.autoconnect)
         self.tick()
@@ -2591,7 +2669,11 @@ class App(ctk.CTk):
                       command=lambda: open_folder(DATA_DIR)).pack(fill="x", padx=14, pady=(6, 14))
 
         c = self.card("Версия")
-        self.ver_lbl = self.hint(c, f"Voice {APP_VERSION} · обновление запускается вручную отдельной программой")
+        c = self.card("Обновления")
+        self.update_sw = self.switch(c, "Автоматически устанавливать обновления",
+                                     cfg.get("auto_install_updates", True), self.schedule_save)
+        self.hint(c, "Новые версии скачиваются в фоне. Если переключатель выключен, они не устанавливаются.")
+        self.ver_lbl = self.hint(c, f"Voice {APP_VERSION} · проверка при запуске")
         self.ver_lbl.bind("<Button-1>", lambda _e: self.unlock_click())
 
     def build_admin(self, tab):
@@ -2967,6 +3049,7 @@ class App(ctk.CTk):
                     muted=sorted(e.peer_muted), fx=bool(self.fx_sw.get()),
                     fx_volume=round(float(self.fxvol_s.get()), 3), toasts=bool(self.toast_sw.get()),
                     auto_connect=bool(self.auto_sw.get()), vpn=bool(self.vpn_sw.get()),
+                    auto_install_updates=bool(self.update_sw.get()),
                     vpn_path=self.vpn_path, chat_bg=self.chat_bg_path,
                     admin_mode=self.admin_built, admin=dict(self.admin_settings()))
 
