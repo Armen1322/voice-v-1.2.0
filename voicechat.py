@@ -36,7 +36,7 @@ import tkinter as tk
 from PIL import Image, ImageEnhance, ImageOps, ImageTk, ImageGrab
 
 # Версия программы. Увеличивайте её при каждом обновлении (1.1.0 -> 1.1.1 -> 1.2.0).
-APP_VERSION = "1.6.2"
+APP_VERSION = "1.6.3"
 # Автообновления внутри Voice отключены. Выпуск и установка обновлений — отдельными скриптами.
 GITHUB_REPO = "Armen1322/voice-v-1.2.0"  # только URL фонового изображения; автообновлений нет
 
@@ -139,8 +139,14 @@ OWNER_TOKEN_FILE = os.path.join(DATA_DIR, "update_owner.dpapi")
 
 
 def read_update_policy():
-    """Читает общее разрешение владельца. При сетевой ошибке вызывающий код запрещает обновление."""
-    req = urllib.request.Request(UPDATE_POLICY_URL, headers={"User-Agent": "Voice-Updater"})
+    """Читает актуальное общее разрешение владельца без использования старой CDN-копии."""
+    # Уникальный query-параметр не даёт CDN вернуть закэшированное старое значение.
+    url = f"{UPDATE_POLICY_URL}?v={time.time_ns()}"
+    req = urllib.request.Request(url, headers={
+        "User-Agent": "Voice-Updater",
+        "Cache-Control": "no-cache, no-store",
+        "Pragma": "no-cache",
+    })
     with urllib.request.urlopen(req, timeout=12) as response:
         policy = json.loads(response.read(100_001).decode("utf-8"))
     if not isinstance(policy, dict) or not isinstance(policy.get("enabled"), bool):
