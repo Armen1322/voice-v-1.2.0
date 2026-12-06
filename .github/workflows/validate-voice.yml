@@ -3,7 +3,8 @@ name: Validate Voice source
 on:
   push:
     branches:
-      - release/voice-1.6.0
+      - main
+      - 'release/voice-*'
 
 jobs:
   syntax:
