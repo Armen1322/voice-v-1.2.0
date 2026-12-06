@@ -36,7 +36,7 @@ import tkinter as tk
 from PIL import Image, ImageEnhance, ImageOps, ImageTk, ImageGrab
 
 # Версия программы. Увеличивайте её при каждом обновлении (1.1.0 -> 1.1.1 -> 1.2.0).
-APP_VERSION = "1.6.1"
+APP_VERSION = "1.6.2"
 # Автообновления внутри Voice отключены. Выпуск и установка обновлений — отдельными скриптами.
 GITHUB_REPO = "Armen1322/voice-v-1.2.0"  # только URL фонового изображения; автообновлений нет
 
@@ -100,7 +100,12 @@ SOUND_MAX_BYTES = 180_000
 SYSTEM_SID = 255
 KIND_USER, KIND_SYSTEM, KIND_ANNOUNCE, KIND_FILE, KIND_DELETED = 0, 1, 2, 3, 4
 CHAT_LIMIT = 300
-CHAT_UI_MAX_MESSAGES = 200
+CHAT_MEMORY_MODES = {
+    "Экономия": {"messages": 50, "thumbnail": (160, 110), "background": (900, 600)},
+    "Баланс": {"messages": 100, "thumbnail": (220, 150), "background": (1200, 800)},
+    "Больше истории": {"messages": 200, "thumbnail": (300, 200)},
+}
+DEFAULT_CHAT_MEMORY_MODE = "Баланс"
 FILE_MAX_BYTES = 250 * 1024 * 1024
 FILE_MAGIC = b"VUP1"
 
@@ -2077,6 +2082,7 @@ class App(ctk.CTk):
         except Exception:
             pass
         cfg = load_settings()
+        self._set_chat_memory_profile(str(cfg.get("chat_memory_mode", DEFAULT_CHAT_MEMORY_MODE)))
         size = str(cfg.get("size", ""))
         self.geometry(size if re.fullmatch(r"\d{3,4}x\d{3,4}", size) else "480x800")
         self.minsize(440, 640)
@@ -2698,7 +2704,7 @@ class App(ctk.CTk):
                     pass
             with Image.open(path) as source:
                 background = source.convert("RGB")
-                background.thumbnail((1600, 1000), Image.Resampling.LANCZOS)
+                background.thumbnail(self.chat_background_max_size, Image.Resampling.LANCZOS)
             self._chat_bg_original = background
             self._draw_chat_background()
         except Exception as ex:
@@ -2770,6 +2776,24 @@ class App(ctk.CTk):
         self.refresh_chat_background()
         self.schedule_save()
 
+    def _set_chat_memory_profile(self, mode):
+        if mode not in CHAT_MEMORY_MODES:
+            mode = DEFAULT_CHAT_MEMORY_MODE
+        profile = CHAT_MEMORY_MODES[mode]
+        self.chat_memory_mode = mode
+        self.chat_ui_max_messages = profile["messages"]
+        self.chat_thumbnail_size = profile["thumbnail"]
+        self.chat_background_max_size = profile.get("background", (1600, 1000))
+
+    def on_chat_memory_mode(self, *_):
+        self._set_chat_memory_profile(self.chat_memory_var.get())
+        if hasattr(self, "_chat_rendered_messages") and hasattr(self, "chat_canvas"):
+            self._chat_rendered_messages = self._chat_rendered_messages[-self.chat_ui_max_messages:]
+            self._rebuild_chat_view()
+        if hasattr(self, "chat_bg_path"):
+            self.refresh_chat_background()
+        self.schedule_save()
+
     def build_settings(self, tab, cfg):
         self.body = ctk.CTkScrollableFrame(tab, fg_color="transparent")
         self.body.pack(fill="both", expand=True)
@@ -2835,6 +2859,17 @@ class App(ctk.CTk):
         ctk.CTkButton(c, text="Проверить звук и уведомление", height=34, corner_radius=10,
                       fg_color=FIELD, hover_color=FIELD_HOVER, font=self.f_text, text_color=TEXT,
                       command=self.test_notify).pack(fill="x", padx=14, pady=(6, 14))
+
+        c = self.card("Экономия памяти")
+        self.chat_memory_var = ctk.StringVar(value=self.chat_memory_mode)
+        self.chat_memory_var.trace_add("write", lambda *_: self.on_chat_memory_mode())
+        self.menu(c, "Режим истории и миниатюр", list(CHAT_MEMORY_MODES), self.chat_memory_var)
+        self.hint(
+            c,
+            "Уменьшает только кэш интерфейса: число сообщений в окне чата, миниатюры и фон. "
+            "Это не жёсткий лимит всей ОЗУ. Обработка микрофона, кодек и аудиобуферы не меняются."
+        )
+        ctk.CTkFrame(c, fg_color="transparent", height=8).pack()
 
         c = self.card("Запуск")
         self.auto_sw = self.switch(c, "Подключаться автоматически при запуске",
@@ -3360,6 +3395,7 @@ class App(ctk.CTk):
                     fx_volume=round(float(self.fxvol_s.get()), 3), toasts=bool(self.toast_sw.get()),
                     auto_connect=bool(self.auto_sw.get()), vpn=bool(self.vpn_sw.get()),
                     vpn_path=self.vpn_path, chat_bg=self.chat_bg_path,
+                    chat_memory_mode=self.chat_memory_var.get(),
                     admin_mode=self.admin_built, admin=dict(self.admin_settings()))
 
     def save_settings(self):
@@ -3405,8 +3441,8 @@ class App(ctk.CTk):
         if m.get("id") is not None and int(m["id"]) in self._chat_hidden_ids:
             return
         self._chat_rendered_messages.append(dict(m))
-        if len(self._chat_rendered_messages) > CHAT_UI_MAX_MESSAGES:
-            self._chat_rendered_messages = self._chat_rendered_messages[-CHAT_UI_MAX_MESSAGES:]
+        if len(self._chat_rendered_messages) > self.chat_ui_max_messages:
+            self._chat_rendered_messages = self._chat_rendered_messages[-self.chat_ui_max_messages:]
             self._rebuild_chat_view()
             return
         at_bottom = canvas.yview()[1] > 0.98
@@ -3520,7 +3556,7 @@ class App(ctk.CTk):
         try:
             with Image.open(path) as source:
                 image = source.convert("RGB")
-                image.thumbnail((300, 200), Image.Resampling.LANCZOS)
+                image.thumbnail(self.chat_thumbnail_size, Image.Resampling.LANCZOS)
             photo = ImageTk.PhotoImage(image)
             x = 18
             item = self.chat_canvas.create_image(x, y, image=photo, anchor="nw",
