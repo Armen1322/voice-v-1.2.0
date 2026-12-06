@@ -36,7 +36,7 @@ import tkinter as tk
 from PIL import Image, ImageEnhance, ImageOps, ImageTk, ImageGrab
 
 # Версия программы. Увеличивайте её при каждом обновлении (1.1.0 -> 1.1.1 -> 1.2.0).
-APP_VERSION = "1.6.0"
+APP_VERSION = "1.6.1"
 # Автообновления внутри Voice отключены. Выпуск и установка обновлений — отдельными скриптами.
 GITHUB_REPO = "Armen1322/voice-v-1.2.0"  # только URL фонового изображения; автообновлений нет
 
@@ -44,6 +44,47 @@ def resource_path(name):
     """Путь к ресурсу как при обычном запуске, так и внутри PyInstaller."""
     base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
     return os.path.join(base, name)
+
+
+def process_memory_mb():
+    """Возвращает текущую физическую память процесса Voice в МБ (Windows)."""
+    if os.name != "nt":
+        return None
+
+    class PROCESS_MEMORY_COUNTERS_EX(ctypes.Structure):
+        _fields_ = [
+            ("cb", ctypes.c_ulong),
+            ("PageFaultCount", ctypes.c_ulong),
+            ("PeakWorkingSetSize", ctypes.c_size_t),
+            ("WorkingSetSize", ctypes.c_size_t),
+            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+            ("PagefileUsage", ctypes.c_size_t),
+            ("PeakPagefileUsage", ctypes.c_size_t),
+            ("PrivateUsage", ctypes.c_size_t),
+        ]
+
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        psapi = ctypes.WinDLL("psapi", use_last_error=True)
+        get_current_process = kernel32.GetCurrentProcess
+        get_current_process.restype = ctypes.c_void_p
+        get_memory_info = psapi.GetProcessMemoryInfo
+        get_memory_info.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(PROCESS_MEMORY_COUNTERS_EX),
+            ctypes.c_ulong,
+        ]
+        get_memory_info.restype = ctypes.c_int
+        counters = PROCESS_MEMORY_COUNTERS_EX()
+        counters.cb = ctypes.sizeof(counters)
+        if not get_memory_info(get_current_process(), ctypes.byref(counters), counters.cb):
+            return None
+        return counters.WorkingSetSize / (1024 * 1024)
+    except Exception:
+        return None
 
 
 # ---------------------------------------------------------------- протокол (UDP)
@@ -59,6 +100,7 @@ SOUND_MAX_BYTES = 180_000
 SYSTEM_SID = 255
 KIND_USER, KIND_SYSTEM, KIND_ANNOUNCE, KIND_FILE, KIND_DELETED = 0, 1, 2, 3, 4
 CHAT_LIMIT = 300
+CHAT_UI_MAX_MESSAGES = 200
 FILE_MAX_BYTES = 250 * 1024 * 1024
 FILE_MAGIC = b"VUP1"
 
@@ -1108,7 +1150,7 @@ class Engine:
         self.denoiser = None
         self.sock = self.in_stream = self.out_stream = None
         self.threads = []
-        self.events = collections.deque()   # события для интерфейса: join, leave, chat, kicked...
+        self.events = collections.deque(maxlen=512)   # ограничиваем очередь, чтобы память не росла без границ
         self.heal_count = 0      # сколько раз программа сама «вылечила» звук или связь
         self.host, self.port = "", 0
         self.mic_dev = self.spk_dev = None
@@ -1244,6 +1286,8 @@ class Engine:
             return
         arr = fx_wave(name).astype(np.float32) * float(self.fx_volume)
         with self.fx_lock:
+            if len(self.fx_list) >= 8:
+                self.fx_list.pop(0)
             self.fx_list.append([arr, 0])
 
     # -- колбэки звуковых карт
@@ -1469,6 +1513,9 @@ class Engine:
         if sid == self.my_sid or not 1 <= total <= 80 or index >= total:
             return
         key = (sid, tid)
+        if key not in self.sound_parts and len(self.sound_parts) >= 16:
+            oldest_key = min(self.sound_parts, key=lambda candidate: self.sound_parts[candidate]["time"])
+            self.sound_parts.pop(oldest_key, None)
         item = self.sound_parts.setdefault(key, {"total": total, "parts": {}, "time": time.time()})
         if item["total"] != total:
             self.sound_parts.pop(key, None)
@@ -1485,6 +1532,8 @@ class Engine:
             try:
                 samples = _decode_sound_wav(raw)
                 with self.fx_lock:
+                    if len(self.fx_list) >= 8:
+                        self.fx_list.pop(0)
                     self.fx_list.append([samples.astype(np.float32) * 0.8, 0])
                 self.events.append(("sound", self.roster.get(sid, "Участник")))
             except Exception as ex:
@@ -1502,13 +1551,16 @@ class Engine:
         mine = kind in (KIND_USER, KIND_FILE) and sid == self.my_sid
         if mine:
             self.outbox.pop(cid, None)  # эхо сервера = подтверждение доставки
-        if mid in self.chat_seen:
+        if mid <= self.chat_last or mid in self.chat_seen:
             return
         self.chat_seen.add(mid)
         if self.chat_last == 0:
             self.chat_last = mid - 1
         while self.chat_last + 1 in self.chat_seen:
+            self.chat_seen.remove(self.chat_last + 1)
             self.chat_last += 1
+        if len(self.chat_seen) > 512:
+            self.chat_seen = set(sorted(self.chat_seen)[-512:])
         self.events.append(("chat", dict(id=mid, t=t, kind=kind, sid=sid, name=name, text=text,
                                          mine=mine, replay=replay)))
 
@@ -2044,6 +2096,7 @@ class App(ctk.CTk):
         self.toasts = []
         self.unread = 0
         self.last_bytes = (0, 0, time.time())
+        self._stats_t = 0.0
         self.rows = {}
         self.roster_key = None
         self.admin_built = False
@@ -2643,7 +2696,10 @@ class App(ctk.CTk):
                         target.write(response.read())
                 except Exception:
                     pass
-            self._chat_bg_original = Image.open(path).convert("RGB")
+            with Image.open(path) as source:
+                background = source.convert("RGB")
+                background.thumbnail((1600, 1000), Image.Resampling.LANCZOS)
+            self._chat_bg_original = background
             self._draw_chat_background()
         except Exception as ex:
             log_note("Не удалось загрузить фон чата: " + str(ex))
@@ -3349,6 +3405,10 @@ class App(ctk.CTk):
         if m.get("id") is not None and int(m["id"]) in self._chat_hidden_ids:
             return
         self._chat_rendered_messages.append(dict(m))
+        if len(self._chat_rendered_messages) > CHAT_UI_MAX_MESSAGES:
+            self._chat_rendered_messages = self._chat_rendered_messages[-CHAT_UI_MAX_MESSAGES:]
+            self._rebuild_chat_view()
+            return
         at_bottom = canvas.yview()[1] > 0.98
         stamp = fmt_clock(m["t"]) + "  "
         if self._first_unread_id is not None and m.get("id") == self._first_unread_id:
@@ -3460,7 +3520,7 @@ class App(ctk.CTk):
         try:
             with Image.open(path) as source:
                 image = source.convert("RGB")
-                image.thumbnail((360, 240), Image.Resampling.LANCZOS)
+                image.thumbnail((300, 200), Image.Resampling.LANCZOS)
             photo = ImageTk.PhotoImage(image)
             x = 18
             item = self.chat_canvas.create_image(x, y, image=photo, anchor="nw",
@@ -3503,7 +3563,19 @@ class App(ctk.CTk):
         if anchor_candidates:
             anchor_id, anchor_offset = anchor_candidates[0]
 
-        cached_paths = dict(self._chat_image_paths)
+        retained_file_ids = set()
+        for message in messages:
+            if message.get("kind") == KIND_FILE:
+                try:
+                    file_meta = json.loads(message.get("text", ""))
+                    if isinstance(file_meta, dict) and file_meta.get("id") is not None:
+                        retained_file_ids.add(str(file_meta["id"]))
+                except (ValueError, TypeError, AttributeError):
+                    pass
+        cached_paths = {
+            file_id: path for file_id, path in self._chat_image_paths.items()
+            if file_id in retained_file_ids
+        }
         self.chat_clear()
         self._chat_image_paths.update(cached_paths)
         for message in messages:
@@ -4141,7 +4213,7 @@ class App(ctk.CTk):
             import traceback
             log_error(traceback.format_exc())
         finally:
-            self.after(100, self.tick)
+            self.after(200, self.tick)
 
     def _tick(self):
         e = self.engine
@@ -4219,19 +4291,27 @@ class App(ctk.CTk):
             self.vpn_lbl.configure(text=f"Radmin VPN: {res}. {self.vpn_path}" if self.vpn_path else
                                    "Radmin VPN не найден", text_color=MUTED if res in ("запущен", "уже запущен") else YELLOW)
 
-        # трафик и пинг
-        bi, bo, t0 = self.last_bytes
-        if now - t0 >= 1.0 and e.running:
-            dt = now - t0
-            ping = f"   ·   пинг {e.rtt_ms:.0f} мс" if e.rtt_ms is not None else ""
-            self.traffic_lbl.configure(
-                text=f"Трафик:  ↑ {(e.bytes_out - bo) * 8 / dt / 1000:.0f} кбит/с   "
-                     f"↓ {(e.bytes_in - bi) * 8 / dt / 1000:.0f} кбит/с{ping}")
-            self.last_bytes = (e.bytes_in, e.bytes_out, now)
-        elif not e.running:
-            if self.last_bytes != (0, 0, 0):
-                self.traffic_lbl.configure(text="")
-            self.last_bytes = (0, 0, 0)
+        # Сетевой трафик и память процесса обновляются раз в секунду.
+        if now - self._stats_t >= 1.0:
+            bi, bo, t0 = self.last_bytes
+            if e.running:
+                if t0 > 0:
+                    dt = max(0.05, now - t0)
+                    up_kbps = (e.bytes_out - bo) * 8 / dt / 1000
+                    down_kbps = (e.bytes_in - bi) * 8 / dt / 1000
+                else:
+                    up_kbps = down_kbps = 0.0
+                ping = f" · пинг {e.rtt_ms:.0f} мс" if e.rtt_ms is not None else ""
+                traffic_text = f"Трафик: ↑ {up_kbps:.0f} кбит/с  ↓ {down_kbps:.0f} кбит/с{ping}"
+                self.last_bytes = (e.bytes_in, e.bytes_out, now)
+            else:
+                traffic_text = "Трафик: —"
+                self.last_bytes = (0, 0, 0)
+
+            memory_mb = process_memory_mb()
+            memory_text = f"{memory_mb:.0f} МБ" if memory_mb is not None else "н/д"
+            self.traffic_lbl.configure(text=f"{traffic_text}   ·   ОЗУ: {memory_text}")
+            self._stats_t = now
 
         if self.admin_built:
             self.update_admin(now)
