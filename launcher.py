@@ -32,9 +32,16 @@ def version_of(path):
 
 
 def updates_allowed():
-    """Скачанный исходник применяется только при разрешении владельца в GitHub."""
-    url = "https://raw.githubusercontent.com/Armen1322/voice-v-1.2.0/main/update_policy.json"
-    request = urllib.request.Request(url, headers={"User-Agent": "Voice-Updater"})
+    """Скачанный исходник применяется только при актуальном разрешении владельца."""
+    url = (
+        "https://raw.githubusercontent.com/Armen1322/voice-v-1.2.0/main/update_policy.json"
+        f"?v={time.time_ns()}"
+    )
+    request = urllib.request.Request(url, headers={
+        "User-Agent": "Voice-Updater",
+        "Cache-Control": "no-cache, no-store",
+        "Pragma": "no-cache",
+    })
     try:
         with urllib.request.urlopen(request, timeout=8) as response:
             policy = json.loads(response.read(100_001).decode("utf-8"))
